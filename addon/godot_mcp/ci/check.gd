@@ -482,8 +482,8 @@ func _check_circular_dependencies() -> String:
 	if r.has("error"):
 		return "FAILED: " + str(r["error"].get("message", r["error"]))
 	for cycle: Array in r["result"].get("circular_dependencies", []):
-		if cycle.any(func(p: Variant) -> bool: return _in_gdignore(str(p))):
-			continue  # Godot does not import a folder with a .gdignore
+		if cycle.all(func(p: Variant) -> bool: return _in_gdignore(str(p))):
+			continue  # all in folders Godot leaves out (.gdignore); a cycle through one is still reported
 		for scene: Variant in cycle:
 			_in_cycles[str(scene)] = true
 		var first := str(cycle[0])
