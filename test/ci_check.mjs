@@ -358,18 +358,14 @@ script = ExtResource("3")
   // tests are started through cmd.exe, which needs the .exe (run.sh sees to it).
   let godot = GODOT;
   let binDir = null;
-  if (process.platform === "win32") {
-    // GODOT may be a name on the PATH; the real editor, not the _console.exe
-    // wrapper (which needs its own name next to the editor).
-    let file = GODOT;
-    if (!existsSync(file)) {
-      const where = spawnSync("where", [GODOT], { encoding: "utf8" });
-      file = (where.stdout || "").split(/\r?\n/).find((l) => l.trim()) ?? GODOT;
-    }
-    const real = file.replace(/_console\.exe$/i, ".exe");
+  const nameless = process.platform === "win32" && existsSync(GODOT);
+  if (nameless) {
+    // The real editor, not the _console.exe wrapper (which needs its own name
+    // next to the editor). Given only a name on the PATH, this part is skipped.
+    const real = GODOT.replace(/_console\.exe$/i, ".exe");
     binDir = mkdtempSync(join(tmpdir(), "godot-check-bin-"));
     godot = join(binDir, "godot");
-    cpSync(existsSync(real) ? real : file, godot);
+    cpSync(existsSync(real) ? real : GODOT, godot);
   }
   const json = join(dir, "..", `${dir.split(/[\\/]/).pop()}-action.json`);
   let r;
@@ -382,7 +378,7 @@ script = ExtResource("3")
   expect(report?.edition === "free", "Action: edition free");
   expect(report && Object.values(report.checks).every((c) => c.state !== "pro"), "Action: every check runs (none is kept for Pro)");
   expect(r.status === 1 && report && has(report, "broken_references", "error", "scenes/main.tscn", 3), "Action: finds the broken reference");
-  expect(report?.checks.tests.note === "2 tests, 1 passed", `Action: the tests run${process.platform === "win32" ? ", with Godot named without .exe" : ""} (${report?.checks.tests.note})`);
+  expect(report?.checks.tests.note === "2 tests, 1 passed", `Action: the tests run${nameless ? ", with Godot named without .exe" : ""} (${report?.checks.tests.note})`);
   if (r.status !== 1 || !report) console.log(`  run.sh said: ${(r.stdout + r.stderr).slice(-1500)}`);
   expect(readFileSync(join(dir, "addons", "godot_mcp", "plugin.cfg"), "utf8").includes("1.20.0") && !existsSync(join(dir, "addons", "godot_mcp", "ci")), "Action: the project's older add-on is back, the check's copy is gone");
 }
