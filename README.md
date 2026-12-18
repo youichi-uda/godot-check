@@ -83,7 +83,7 @@ The tests of godot-check itself: `node test/ci_check.mjs /path/to/godot` (Godot 
 
 ## How it works, and what it cannot see
 
-- **It runs no code of your game**, except your tests when the `tests` check runs. It reads the files and asks Godot to load scripts and scenes, but it does not instantiate them. Loading a script runs its `static var` initializers, as Godot's own `--check-only` does.
+- **What of your project runs.** The checks read the files and have Godot load scripts and scenes without instantiating them; loading a script runs its `static var` initializers, as Godot's own `--check-only` does. But `godot --import` and the `gdscript_warnings` check start Godot's editor without a window, and the editor runs the project's enabled editor plugins and `@tool` scripts. The `tests` check runs your tests. So treat godot-check like a build of the project: on pull requests from forks, use the `pull_request` trigger (not `pull_request_target`), give the job no secrets, and keep `permissions:` read-only.
 - **Run `--import` first.** The Action does this for you. UIDs are looked up in the cache that the import writes.
 - **The checks are GDScript files** in `addon/godot_mcp/`. The Action copies them into the project for the run, under `addons/godot_mcp/`, and removes them afterwards. If the project already has a Godot MCP Pro add-on without these checks, it is moved aside meanwhile and put back.
 - **Paths built at run time** (`"res://levels/%d.tscn" % n`) are not seen. A path that only appears in a string is a warning, not an error: the game may write that file itself. A path written on the line after `load(` is also taken as such a string.
@@ -137,6 +137,15 @@ godot-check は、Godot 4 のプロジェクトを、push と pull request の�
 - 外すフォルダー: `exclude`。
 
 全部の項目と既定の値は [godot-check.example.cfg](godot-check.example.cfg) にあります。
+
+### プロジェクトの何が動くか
+
+検査そのものは、ファイルを読み、スクリプトとシーンを読み込むだけです（実体は作りません）。ただし次のものは動きます。
+
+- `godot --import` と `gdscript_warnings` の検査は、画面の無い Godot のエディタを起動します。そのエディタの中で、プロジェクトで有効にしたエディタ用プラグインと `@tool` のスクリプトが動きます。
+- `tests` の検査は、プロジェクトの試験を回します。
+
+ですから、プロジェクトのビルドと同じように扱ってください。fork からの pull request には `pull_request`（`pull_request_target` ではなく）を使い、ジョブに秘密情報を渡さず、`permissions:` は読み取りだけにします。
 
 ### できないこと
 

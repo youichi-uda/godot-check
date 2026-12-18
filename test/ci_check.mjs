@@ -93,6 +93,10 @@ texture = ExtResource("2")
     "scenes/a.tscn": `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="PackedScene" path="res://scenes/b.tscn" id="1"]\n\n[node name="A" type="Node2D"]\n\n[node name="B" parent="." instance=ExtResource("1")]\n`,
     "scenes/b.tscn": `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="PackedScene" path="res://scenes/a.tscn" id="1"]\n\n[node name="B" type="Node2D"]\n`,
     "bad.gd": "extends Node\nfunc _ready():\n\tvar x = \n",
+    "ignored/.gdignore": "",
+    "ignored/x.tscn": `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="PackedScene" path="res://ignored/y.tscn" id="1"]\n\n[node name="X" type="Node"]\n\n[node name="Y" parent="." instance=ExtResource("1")]\n`,
+    "ignored/y.tscn": `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="PackedScene" path="res://ignored/x.tscn" id="1"]\n\n[node name="Y" type="Node"]\n\n[node name="X" parent="." instance=ExtResource("1")]\n`,
+    "ignored/unused.png": PNG,
     ...(ABSTRACT ? { "abstract.gd": "@abstract\nclass_name AbstractThing\nextends Node\n" } : {}),
     "save.gd": "extends Node\nfunc save():\n\tFileAccess.open(\"res://saves/slot1.json\", FileAccess.WRITE)\n",
     "export_presets.cfg": `[preset.0]
@@ -125,6 +129,7 @@ codesign/password="hunter2"
     expect(has(report, "circular_dependencies", "error", "scenes/a.tscn"), "scenes that include each other");
     expect(has(report, "unused_resources", "info", "art/unused.png"), "unused file is a note");
     expect(!report.findings.some((f) => f.file === "art/used.png"), "a used file is not reported");
+    expect(!report.findings.some((f) => f.file.startsWith("ignored/")), "nothing in a folder with a .gdignore is reported");
     expect(report.checks.scene_complexity.state === "ran", "scene complexity ran");
     expect(report.checks.uid.note.includes("Git"), "uid: says it did not compare with Git outside a repository");
     expect(!out.includes("Nonexistent function 'get_edited_scene_root'"), "no editor call without an editor");

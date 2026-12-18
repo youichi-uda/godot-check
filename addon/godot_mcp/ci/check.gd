@@ -482,6 +482,8 @@ func _check_circular_dependencies() -> String:
 	if r.has("error"):
 		return "FAILED: " + str(r["error"].get("message", r["error"]))
 	for cycle: Array in r["result"].get("circular_dependencies", []):
+		if cycle.any(func(p: Variant) -> bool: return _in_gdignore(str(p))):
+			continue  # Godot does not import a folder with a .gdignore
 		for scene: Variant in cycle:
 			_in_cycles[str(scene)] = true
 		var first := str(cycle[0])
@@ -548,7 +550,7 @@ func _check_unused_resources() -> String:
 		return "FAILED: " + str(r["error"].get("message", r["error"]))
 	var ignore: Array = Array(_setting("unused_resources", "ignore", PackedStringArray()))
 	for path: Variant in r["result"].get("unused_resources", []):
-		if ignore.any(func(g: String) -> bool: return str(path).match(g)):
+		if ignore.any(func(g: String) -> bool: return str(path).match(g)) or _in_gdignore(str(path)):
 			continue
 		_add({"file": path, "line": 0, "message": "No scene, resource, script or setting refers to it. Paths put together at run time are not seen: check before deleting."})
 	return ""
@@ -764,6 +766,16 @@ func _excluded(path: String) -> bool:
 	for glob: Variant in _setting("godot_check", "exclude", PackedStringArray()):
 		if path.match(str(glob)):
 			return true
+	return false
+
+
+## In a folder (or below one) that has a .gdignore: Godot leaves it out.
+func _in_gdignore(path: String) -> bool:
+	var dir := path.get_base_dir()
+	while dir.begins_with("res://") and dir != "res://":
+		if FileAccess.file_exists(dir.path_join(".gdignore")):
+			return true
+		dir = dir.get_base_dir()
 	return false
 
 
