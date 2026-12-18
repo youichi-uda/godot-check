@@ -1,0 +1,1866 @@
+@tool
+extends Node
+
+var editor_plugin: EditorPlugin
+
+
+## Override in subclasses: return {"method_name": Callable}
+const ValueParser := preload("res://addons/godot_mcp/utils/property_parser.gd")
+
+
+func get_commands() -> Dictionary:
+	return {}
+
+
+## Helper: return a success result
+func success(data: Dictionary = {}) -> Dictionary:
+	return {"result": data}
+
+
+## Helper: return an error
+func error(code: int, message: String, data: Dictionary = {}) -> Dictionary:
+	var err := {"code": code, "message": message}
+	if not data.is_empty():
+		err["data"] = data
+	return {"error": err}
+
+
+## Error codes
+func error_not_found(what: String, suggestion: String = "") -> Dictionary:
+	var data := {}
+	if suggestion:
+		data["suggestion"] = suggestion
+	return error(-32001, "%s not found" % what, data)
+
+
+func error_invalid_params(message: String) -> Dictionary:
+	return error(-32602, message)
+
+
+func error_no_scene() -> Dictionary:
+	return error(-32000, "No scene is currently open", {"suggestion": "Use open_scene to open a scene first"})
+
+
+func error_internal(message: String) -> Dictionary:
+	return error(-32603, "Internal error: %s" % message)
+
+
+func error_conflict(message: String, data: Dictionary = {}) -> Dictionary:
+	return error(-32009, message, data)
+
+
+## Get required string param
+func require_string(params: Dictionary, key: String) -> Array:
+	if not params.has(key) or not params[key] is String or (params[key] as String).is_empty():
+		return [null, error_invalid_params("Missing required parameter: %s" % key)]
+	return [params[key] as String, null]
+
+
+## Get optional string param with default
+func optional_string(params: Dictionary, key: String, default: String = "") -> String:
+	if params.has(key) and params[key] is String:
+		return params[key] as String
+	return default
+
+
+## Get optional bool param with default
+func optional_bool(params: Dictionary, key: String, default: bool = false) -> bool:
+	if params.has(key) and params[key] is bool:
+		return params[key] as bool
+	return default
+
+
+## Get optional int param with default.
+##
+## Only converts from types that have a meaningful integer value. int() raises
+## on null, arrays and dictionaries — and a raise inside a command handler
+## aborts the coroutine, so the caller gets no response at all and waits out
+## its full timeout for what is really one bad parameter.
+func optional_int(params: Dictionary, key: String, default: int = 0) -> int:
+	if not params.has(key):
+		return default
+	var value: Variant = params[key]
+	if value is int:
+		return value
+	if value is float:
+		return int(value)
+	if value is bool:
+		return 1 if value else 0
+	if value is String and (value as String).is_valid_int():
+		return (value as String).to_int()
+	return default
+
+
+## Get optional float param with default. Same reasoning as optional_int:
+## float() raises on null, arrays and dictionaries, and a raise inside a
+## handler means the caller never gets a response.
+func optional_float(params: Dictionary, key: String, default: float = 0.0) -> float:
+	if not params.has(key):
+		return default
+	var value: Variant = params[key]
+	if value is float:
+		return value
+	if value is int:
+		return float(value)
+	if value is bool:
+		return 1.0 if value else 0.0
+	if value is String and (value as String).is_valid_float():
+		return (value as String).to_float()
+	return default
+
+
+## Validates that every entry of `params[key]` is a Dictionary.
+##
+## `for entry: Dictionary in some_array` raises on the first non-Dictionary
+## element, which aborts the handler before it can answer. Returns {} when the
+## array is usable, or an error dictionary naming the offending index.
+func require_dictionary_array(params: Dictionary, key: String) -> Dictionary:
+	if not params.has(key) or not params[key] is Array:
+		return error_invalid_params("'%s' array is required" % key)
+	var items: Array = params[key]
+	for i in items.size():
+		if not items[i] is Dictionary:
+			return error_invalid_params(
+				"'%s'[%d] must be an object, got %s" % [key, i, type_string(typeof(items[i]))]
+			)
+	return {}
+
+
+## Get the game process's user data directory.
+## OS.get_user_data_dir() is cached at editor startup and won't reflect
+## project name changes made to project.godot while the editor is running.
+## The game process reads the name from disk, so we must do the same.
+func get_game_user_dir() -> String:
+	var cached_dir := OS.get_user_data_dir()
+	var cfg := ConfigFile.new()
+	var err := cfg.load(ProjectSettings.globalize_path("res://project.godot"))
+	if err != OK:
+		return cached_dir
+	# When use_custom_user_dir=true, editor and game share the same dir
+	# (OS.get_user_data_dir() already resolves to the custom path).
+	if cfg.get_value("application", "config/use_custom_user_dir", false):
+		return cached_dir
+	var disk_name = cfg.get_value("application", "config/name", "")
+	if typeof(disk_name) != TYPE_STRING or (disk_name as String).is_empty():
+		return cached_dir
+	# Sanitize exactly like Godot does when computing the default user dir
+	# (OS::get_user_data_dir -> OS::get_safe_dir_name). Periods are kept:
+	# "MyGame_V0.04" really lives under app_userdata/MyGame_V0.04 (issue #39).
+	var sanitized := get_safe_dir_name(disk_name as String)
+	if sanitized.is_empty():
+		return cached_dir
+	var base_dir := cached_dir.get_base_dir()
+	var game_dir := base_dir.path_join(sanitized)
+	# Ensure the directory exists (game may not have created it yet)
+	if not DirAccess.dir_exists_absolute(game_dir):
+		DirAccess.make_dir_recursive_absolute(game_dir)
+	return game_dir
+
+
+## Port of OS::get_safe_dir_name(name, allow_paths=false) from core/os/os.cpp.
+## Godot replaces each of  : * ? " < > | / \  with "-" and trims whitespace;
+## nothing else is altered. String.validate_filename() is NOT equivalent: it
+## substitutes "_" instead of "-" and also strips "%", so a project name such
+## as "Game 100%" would resolve to a directory the running game never uses.
+static func get_safe_dir_name(dir_name: String) -> String:
+	var safe := dir_name.strip_edges()
+	# "." and ".." are not usable directory names; Godot maps them to words
+	# (so a project named ".." does not resolve to the parent directory).
+	if safe == ".":
+		safe = "dot"
+	elif safe == "..":
+		safe = "twodots"
+	for invalid in [":", "*", "?", "\"", "<", ">", "|", "/", "\\"]:
+		safe = safe.replace(invalid, "-")
+	# Trailing periods are invalid in Windows folder names; Godot strips them
+	# on every platform so the result is the same everywhere.
+	return safe.rstrip(".")
+
+
+## Get EditorInterface
+func get_editor() -> EditorInterface:
+	return editor_plugin.get_editor_interface()
+
+
+## Get the edited scene root
+func get_edited_root() -> Node:
+	# Without an editor (the CI check, headless tests) no scene is being edited.
+	if not Engine.is_editor_hint():
+		return null
+	return EditorInterface.get_edited_scene_root()
+
+
+## Get UndoRedo
+func get_undo_redo() -> EditorUndoRedoManager:
+	return editor_plugin.get_undo_redo()
+
+
+func normalize_project_path(path: String) -> String:
+	if path.is_empty():
+		return ""
+	if path.begins_with("res://") or path.begins_with("user://"):
+		return path.simplify_path()
+	return ProjectSettings.localize_path(path).simplify_path()
+
+
+## Refuses a folder that cannot be searched: a misspelt one would look as if it
+## were empty. {} or an error.
+func guard_folder(path: String) -> Dictionary:
+	if DirAccess.open(path) != null:
+		return {}
+	if FileAccess.file_exists(path):
+		return error_invalid_params("'%s' is a file, not a folder" % path)
+	return error_not_found("Folder '%s'" % path, "Use get_filesystem_tree to see the folders of the project")
+
+
+## Where a path from the project's settings leads: Godot reads one without res://
+## from the project folder on.
+func absolute_project_path(path: String) -> String:
+	if path.is_absolute_path() and not path.begins_with("res://") and not path.begins_with("user://"):
+		return path
+	if path.begins_with("res://") or path.begins_with("user://"):
+		return ProjectSettings.globalize_path(path)
+	return ProjectSettings.globalize_path("res://").path_join(path).simplify_path()
+
+
+## The text of a file: {text} or an error. A binary file is refused: read as text
+## it would look like an almost empty one.
+func read_text_checked(path: String, kind: String) -> Dictionary:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return error_internal("Cannot read '%s': %s" % [path, error_string(FileAccess.get_open_error())])
+	var bytes := file.get_buffer(file.get_length())
+	file.close()
+	if bytes.has(0):
+		return error_invalid_params("'%s' is a binary file, not %s" % [path, kind])
+	var text := bytes.get_string_from_utf8()
+	if text.to_utf8_buffer() != (bytes.slice(3) if bytes.slice(0, 3) == PackedByteArray([0xEF, 0xBB, 0xBF]) else bytes):
+		return error_invalid_params("'%s' is not UTF-8 text, so it cannot be shown as %s" % [path, kind])
+	return {"text": text}
+
+
+## The file that a project setting names. Godot 4.6 and 4.7 store some of them as
+## uid://... "" when no file has that id.
+func file_of_setting(setting: String, default: String = "") -> String:
+	var path := str(ProjectSettings.get_setting(setting, default))
+	if path.begins_with("uid://"):
+		var uid := ResourceUID.text_to_id(path)
+		path = ResourceUID.get_id_path(uid) if uid != ResourceUID.INVALID_ID and ResourceUID.has_id(uid) else ""
+	return path
+
+
+## Compares two project paths for the purpose of a protective guard.
+##
+## Windows and macOS have case-insensitive filesystems, so "res://Player.gd"
+## and "res://player.gd" are the same file while comparing unequal. An exact
+## match would let a differently-cased alias slip past the open-resource
+## guards and overwrite the file the user has open. These guards are meant to
+## refuse when in doubt, so the comparison is case-insensitive: at worst a
+## write is refused that would have been safe, which the caller can override.
+func paths_match(a: String, b: String) -> bool:
+	return a.nocasecmp_to(b) == 0
+
+
+## Refuses a write whose path does not carry one of the expected extensions.
+##
+## Without this, create_shader / create_theme / create_resource and friends
+## will happily ResourceSaver.save over whatever the path points at — a
+## mistyped destination silently destroys a script or an image, with no undo.
+## `what` names the tool's own file kind for the message.
+func guard_expected_extension(path: String, allowed: Array, what: String) -> Dictionary:
+	var ext := path.get_extension().to_lower()
+	if ext in allowed:
+		return {}
+	var pretty: Array = []
+	for e: String in allowed:
+		pretty.append("." + e)
+	return error_invalid_params(
+		"'%s' does not look like %s (expected %s). Refusing to write, since this would overwrite whatever is at that path." % [
+			path, what, ", ".join(pretty)
+		]
+	)
+
+
+func is_scene_resource_path(path: String) -> bool:
+	var ext := path.get_extension().to_lower()
+	return ext == "tscn" or ext == "scn"
+
+
+func get_open_scene_paths() -> Array[String]:
+	var paths: Array[String] = []
+	var open_scenes: PackedStringArray = EditorInterface.get_open_scenes()
+	for scene_path: String in open_scenes:
+		var normalized := normalize_project_path(scene_path)
+		if not normalized.is_empty() and normalized not in paths:
+			paths.append(normalized)
+
+	var root := get_edited_root()
+	if root != null and not root.scene_file_path.is_empty():
+		var active_path := normalize_project_path(root.scene_file_path)
+		if active_path not in paths:
+			paths.append(active_path)
+	return paths
+
+
+func is_scene_path_open(path: String) -> bool:
+	var normalized := normalize_project_path(path)
+	if normalized.is_empty():
+		return false
+	for open_path: String in get_open_scene_paths():
+		if paths_match(open_path, normalized):
+			return true
+	return false
+
+
+func is_active_scene_path(path: String) -> bool:
+	var root := get_edited_root()
+	if root == null:
+		return false
+	return paths_match(normalize_project_path(root.scene_file_path), normalize_project_path(path))
+
+
+func guard_offline_scene_save(path: String) -> Dictionary:
+	if is_scene_resource_path(path) and is_scene_path_open(path):
+		return error_conflict(
+			"Refusing to save open scene '%s' outside the Godot editor state" % normalize_project_path(path),
+			{
+				"path": normalize_project_path(path),
+				"open_scenes": get_open_scene_paths(),
+				"suggestion": "Use live editor changes plus save_scene, or close the scene before offline edits.",
+			}
+		)
+	return {}
+
+
+## Helper: create the parent directory of a res:// path if missing.
+## Returns {} on success, an error dictionary on failure.
+func ensure_parent_dir(path: String) -> Dictionary:
+	var dir := path.get_base_dir()
+	if dir.is_empty() or DirAccess.dir_exists_absolute(dir):
+		return {}
+	var derr := DirAccess.make_dir_recursive_absolute(dir)
+	if derr != OK:
+		return error_internal("Cannot create directory '%s': %s" % [dir, error_string(derr)])
+	return {}
+
+
+## Can this file be written? {} or an error. Godot writes a file next to the
+## target and renames it; ResourceSaver.save() and ProjectSettings.save() return
+## OK when that renaming fails (a write-protected file, as Perforce leaves them),
+## so it has to be found out before.
+func guard_writable(path: String) -> Dictionary:
+	var file_name := path.get_file()
+	if file_name.is_empty() or path.trim_prefix("res://").trim_prefix("user://").contains("//"):
+		return error_invalid_params("'%s' is not the path of a file" % path)
+	var inside := path.trim_prefix("res://").trim_prefix("user://")
+	if path.is_absolute_path() and not path.begins_with("res://") and not path.begins_with("user://") and inside.length() > 2:
+		inside = inside.substr(2) if inside[1] == ":" else inside
+	for character: String in [":", "*", "?", "\"", "<", ">", "|"]:
+		if inside.contains(character):
+			return error_invalid_params("A file name cannot contain '%s': %s" % [character, path])
+	if DirAccess.dir_exists_absolute(path):
+		return error_invalid_params("'%s' is a folder" % path)
+	if FileAccess.file_exists(path):
+		var file := FileAccess.open(path, FileAccess.READ_WRITE)
+		if file == null:
+			# A virus scanner holds a file that was just written for a moment.
+			OS.delay_msec(150)
+			file = FileAccess.open(path, FileAccess.READ_WRITE)
+		if file == null:
+			return error(-32000, "'%s' cannot be written: %s. Nothing was changed." % [path, error_string(FileAccess.get_open_error())], {
+				"suggestion": "The file may be write-protected (version control such as Perforce does that) or open in another program.",
+			})
+		file.close()
+	return {}
+
+
+## ResourceSaver.save() that can be believed: {} or an error. Makes the folder.
+func save_resource_checked(resource: Resource, path: String) -> Dictionary:
+	var blocked := guard_writable(path)
+	if blocked.is_empty():
+		blocked = ensure_parent_dir(path)
+	if not blocked.is_empty():
+		return blocked
+	var err := ResourceSaver.save(resource, path)
+	if err != OK or not FileAccess.file_exists(path):
+		return error_internal("'%s' could not be saved: %s" % [path, error_string(err) if err != OK else "Godot wrote no file"])
+	_last_written[normalize_project_path(path)] = FileAccess.get_sha256(path)
+	return {}
+
+
+## Do two resources hold the same? Parts with a file of their own count by path.
+func same_content(a: Variant, b: Variant, depth := 0) -> bool:
+	if typeof(a) != typeof(b):
+		return false
+	if a is Object or b is Object:
+		if a == b or depth > 12:
+			return true
+		if not (a is Resource and b is Resource) or a.get_class() != b.get_class():
+			return false
+		if depth > 0 and not a.resource_path.is_empty() and not a.resource_path.contains("::"):
+			return a.resource_path == b.resource_path
+		# The items of a Theme, for example, are properties that come and go.
+		var properties := stored_properties(a)
+		if not _same_names(properties, stored_properties(b)):
+			return false
+		for property in properties:
+			if not same_content(a.get(property), b.get(property), depth + 1):
+				return false
+		return true
+	if a is Array:
+		if a.size() != b.size():
+			return false
+		for i in a.size():
+			if not same_content(a[i], b[i], depth + 1):
+				return false
+		return true
+	if a is Dictionary:
+		return a.size() == b.size() and a.keys().all(func(key: Variant) -> bool: return b.has(key) and same_content(a[key], b[key], depth + 1))
+	return a == b
+
+
+func stored_properties(resource: Resource) -> PackedStringArray:
+	var out: PackedStringArray = []
+	for info in resource.get_property_list():
+		if info["usage"] & PROPERTY_USAGE_STORAGE and not info["name"] in ["resource_path", "resource_scene_unique_id"]:
+			out.append(info["name"])
+	return out
+
+
+static func _same_names(a: PackedStringArray, b: PackedStringArray) -> bool:
+	var x := a.duplicate()
+	var y := b.duplicate()
+	x.sort()
+	y.sort()
+	return x == y
+
+
+## path -> SHA-256 of what a command last wrote there. The checkpoints tell by it
+## whether somebody else wrote the file while the command was still at work.
+static var _last_written: Dictionary = {}
+
+const PROJECT_FILE := "res://project.godot"
+
+## What project.godot held when we last read or wrote it: {md5, values: {setting:
+## text}}. Kept at Engine, so that it outlives a reload of the plugin.
+const _PROJECT_FILE_META := "godot_mcp_project_file"
+## Settings that Godot itself does not define are ordered from here on.
+const _NOT_BUILT_IN := 1 << 16
+
+
+## The settings in project.godot: {setting: value}, or null when it cannot be read.
+## text: what the file contained at some moment; null for what it contains now.
+static func _read_project_file(text: Variant = null) -> Variant:
+	var disk := ConfigFile.new()
+	if (disk.parse(text) if text is String else disk.load(PROJECT_FILE)) != OK:
+		return null
+	var values := {}
+	for section in disk.get_sections():
+		for key in disk.get_section_keys(section):
+			if not section.is_empty():
+				values[section + "/" + key] = disk.get_value(section, key)
+			elif key != "config_version" and not key.begins_with("_"):
+				values[key] = disk.get_value("", key)  # a setting without "/" in its name
+	return values
+
+
+static func _is_setting(setting: String, value: Variant) -> bool:
+	return ProjectSettings.has_setting(setting) and var_to_str(ProjectSettings.get_setting(setting)) == var_to_str(value)
+
+
+static func _remember_project_file(values: Dictionary) -> void:
+	var texts := {}
+	for setting: String in values:
+		texts[setting] = var_to_str(values[setting])
+	Engine.set_meta(_PROJECT_FILE_META, {"md5": FileAccess.get_md5(PROJECT_FILE), "values": texts})
+
+
+## Call when the plugin starts. A file that differs from the memory already is
+## not remembered, so the first change of a setting takes it over.
+static func remember_project_file() -> void:
+	if Engine.has_meta(_PROJECT_FILE_META):
+		return
+	var values: Variant = _read_project_file()
+	if values != null and (values as Dictionary).keys().all(func(setting: String) -> bool: return _is_setting(setting, values[setting])):
+		_remember_project_file(values)
+
+
+## Godot's own dialogs save project.godot, too. Once the file holds what the
+## editor has, that is what the next change by somebody else is compared with.
+static func notice_saved_project_file() -> void:
+	var last: Dictionary = Engine.get_meta(_PROJECT_FILE_META, {"md5": "", "values": {}})
+	if FileAccess.get_md5(PROJECT_FILE) == last["md5"]:
+		return
+	var values: Variant = _read_project_file()
+	if values == null or not (values as Dictionary).keys().all(func(setting: String) -> bool: return _is_setting(setting, values[setting])):
+		return
+	# A line that somebody took out is a change, too, unless the editor has none either.
+	for setting: String in last["values"]:
+		if not values.has(setting) and ProjectSettings.has_setting(setting) and not (ProjectSettings.property_can_revert(setting) \
+				and _is_setting(setting, ProjectSettings.property_get_revert(setting))):
+			return
+	_remember_project_file(values)
+
+
+## Call before changing a project setting. Refuses a file that cannot be written,
+## and takes over what another program (Git, a text editor) changed in it since:
+## ProjectSettings.save() writes everything from memory and would undo that.
+func prepare_project_settings_write() -> Dictionary:
+	var blocked := guard_writable(PROJECT_FILE)
+	if not blocked.is_empty():
+		return blocked
+	var problem := take_over_project_file()
+	return {} if problem.is_empty() else error(-32000, "Nothing was changed. " + problem)
+
+
+## Brings what another program changed in project.godot into the memory. What was
+## changed in the editor only stays. Returns why it is not possible, or "".
+static func take_over_project_file() -> String:
+	var last: Dictionary = Engine.get_meta(_PROJECT_FILE_META, {"md5": "", "values": {}})
+	if FileAccess.get_md5(PROJECT_FILE) == last["md5"]:
+		return ""
+	var values: Variant = _read_project_file()
+	if values == null:
+		return "project.godot cannot be read. Look for an unfinished edit or merge marks in it."
+	var todo: Array[String] = []
+	var both: Array[String] = []
+	for setting: String in values:
+		if _is_setting(setting, values[setting]):
+			continue
+		if not last["md5"].is_empty():
+			if last["values"].get(setting) == var_to_str(values[setting]):
+				continue  # only the editor changed it
+			if not _is_as_before(setting, last["values"]):
+				both.append(setting)
+				continue
+		todo.append(setting)
+	if not both.is_empty():
+		return "Another program changed settings in project.godot that also have a new, unsaved value in the editor: %s. Save the project settings in Godot to keep the editor's values, or reload the project to take the file." % ", ".join(both)
+	for setting in todo:
+		ProjectSettings.set_setting(setting, values[setting])
+	# Lines that were taken out, unless the editor has another value by now.
+	for setting: String in last["values"]:
+		if values.has(setting) or not ProjectSettings.has_setting(setting) \
+				or var_to_str(ProjectSettings.get_setting(setting)) != last["values"][setting]:
+			continue
+		if ProjectSettings.property_can_revert(setting):
+			ProjectSettings.set_setting(setting, ProjectSettings.property_get_revert(setting))
+		elif ProjectSettings.get_order(setting) >= _NOT_BUILT_IN:
+			ProjectSettings.clear(setting)
+	_remember_project_file(values)
+	return ""
+
+
+## Has the editor still the value that the file had, or the default?
+static func _is_as_before(setting: String, texts: Dictionary) -> bool:
+	if not ProjectSettings.has_setting(setting):
+		return not texts.has(setting)
+	var before: String = texts.get(setting, var_to_str(ProjectSettings.property_get_revert(setting)))
+	return var_to_str(ProjectSettings.get_setting(setting)) == before
+
+
+## ProjectSettings.save() for the plugin itself, after take_over_project_file().
+static func save_project_file() -> void:
+	ProjectSettings.save()
+	var values: Variant = _read_project_file()
+	if values != null:
+		_remember_project_file(values)
+
+
+## Saves the project settings and reads the changed ones back from the file.
+## before: {setting: the value it had, or null when it was not there}. When the
+## save fails, memory goes back to that, and an error is returned; {} otherwise.
+func save_project_settings_checked(before: Dictionary) -> Dictionary:
+	var err := ProjectSettings.save()
+	var values: Variant = _read_project_file()
+	if err == OK and values == null:
+		err = ERR_FILE_CANT_READ
+	if err == OK:
+		for setting: String in before:
+			# A value that equals Godot's default is not written to the file.
+			if values.has(setting) and not _is_setting(setting, values[setting]):
+				err = ERR_FILE_CANT_WRITE
+	if err != OK:
+		for setting: String in before:
+			if before[setting] == null:
+				ProjectSettings.clear(setting)
+			else:
+				ProjectSettings.set_setting(setting, before[setting])
+		return error_internal("project.godot could not be saved: %s. Nothing was changed." % error_string(err))
+	_remember_project_file(values)
+	return {}
+
+
+## Is what is changed on this node written to the open scene? Not for nodes
+## inside an instanced scene, unless that has Editable Children.
+func is_saved_with_scene(node: Node) -> bool:
+	var root := get_edited_root()
+	while node != null and node != root and node.owner != root:
+		if node.owner == null or not root.is_editable_instance(node.owner):
+			return false
+		node = node.owner
+	return node != null
+
+
+## Refuses a change on such a node: it would be gone after saving. Use it for the
+## node that is changed, and for the parent of a node that is added.
+func guard_saved_with_scene(node: Node) -> Dictionary:
+	if is_saved_with_scene(node):
+		return {}
+	var instance := node
+	while instance.owner != null and instance.owner != get_edited_root():
+		instance = instance.owner
+	if instance == node or instance.scene_file_path.is_empty():
+		return error_conflict("Node '%s' is not part of the saved scene (a script made it), so the change would be lost. Nothing was changed." % get_edited_root().get_path_to(node))
+	return error_conflict("Node '%s' belongs to the instanced scene '%s'. The change would be lost when this scene is saved. Nothing was changed." % [get_edited_root().get_path_to(node), instance.scene_file_path], {
+		"suggestion": "Open '%s' and change it there, or turn on Editable Children for '%s' in the scene tree." % [instance.scene_file_path, get_edited_root().get_path_to(instance)],
+	})
+
+
+## Built-in resources of an instanced (or inherited) scene are not written when
+## the open scene is saved, also not with Editable Children.
+func guard_own_resource(resource: Resource) -> Dictionary:
+	var owner_scene := resource.resource_path.get_slice("::", 0)
+	if not "::" in resource.resource_path or owner_scene == get_edited_root().scene_file_path:
+		return {}
+	return error_conflict("Nothing was changed. The %s is part of '%s', so the change would be lost when this scene is saved." % [resource.get_class(), owner_scene], {
+		"suggestion": "Open '%s' and change it there, or give the node a resource of its own here." % owner_scene,
+	})
+
+
+## Helper: unwrap the (possibly multi-)wrapped {"result": ...} envelope returned
+## by the game IPC channel. The game writes its own {"result": ...} envelope and
+## the transport wraps it again, so consumers must unwrap defensively.
+func unwrap_game_result(result: Dictionary) -> Dictionary:
+	var payload: Variant = result
+	while payload is Dictionary and payload.has("result") and payload["result"] is Dictionary:
+		payload = payload["result"]
+	return payload if payload is Dictionary else {}
+
+
+## Shared IPC helper: send a command to the running game and await its response.
+## Only one game command may be in flight: the request and response files are
+## shared, so two at once would overwrite each other's request and consume each
+## other's reply. Static, because each command file has its own instance.
+static var _game_command_busy := false
+static var _game_command_seq := 0
+
+
+## Called when the plugin starts. Static state outlives a plugin disable or
+## reload; a lock held by a handler that was freed mid-await would otherwise
+## block game commands and text writes for the rest of the editor session.
+## The failed-save registry is kept: those buffers are still open and still
+## hold edits that are not on disk.
+static func reset_session_state() -> void:
+	_game_command_busy = false
+	_text_write_gates.clear()
+
+
+func send_game_command(command: String, params: Dictionary = {}, timeout_sec: float = 5.0) -> Dictionary:
+	var ei := get_editor()
+	if not ei.is_playing_scene():
+		return error(-32000, "No scene is currently playing", {"suggestion": "Use play_scene first"})
+
+	# Wait for any in-flight game command rather than trampling it. One
+	# monotonic deadline covers the wait and the command itself: the MCP
+	# server's timeout is sized from timeout_sec, so a queued command must not
+	# start a fresh full run the caller has already given up on.
+	var deadline_ms := Time.get_ticks_msec() + int(timeout_sec * 1000.0)
+	var session := _play_session_gen
+	while _game_command_busy and Time.get_ticks_msec() < deadline_ms:
+		await get_tree().create_timer(0.05).timeout
+	var remaining_sec := (deadline_ms - Time.get_ticks_msec()) / 1000.0
+	if session != _play_session_gen or not ei.is_playing_scene():
+		return error(-32000, "The game stopped while this command was waiting", {"suggestion": "Nothing was sent. Start the game again and retry."})
+	if _game_command_busy or remaining_sec < 0.5:
+		return error(-32000, "Timed out waiting for another game command to finish", {
+			"suggestion": "Retry once it finishes; game commands are serialised because they share one request channel.",
+		})
+
+	# Tell the game how long this editor will wait for it. Long-running game
+	# operations that inject input (move_to) must finish inside it, or they
+	# keep keys held after the caller has already received a timeout.
+	var sent_params := params.duplicate()
+	# Absolute expiry on the wall clock shared by editor and game: a relative
+	# budget would restart whenever the game finally reads the request (a
+	# stalled game can pick it up long after it was written).
+	sent_params["_mcp_expires_unix"] = Time.get_unix_time_from_system() + remaining_sec
+	_game_command_busy = true
+	var result := await _send_game_command_locked(command, sent_params, remaining_sec, session)
+	_game_command_busy = false
+	return result
+
+
+func _send_game_command_locked(command: String, params: Dictionary, timeout_sec: float, session: int = -1) -> Dictionary:
+	if session < 0:
+		session = _play_session_gen
+	var ei := get_editor()
+	var user_dir := get_game_user_dir()
+	var request_path := user_dir + "/mcp_game_request"
+	var response_path := user_dir + "/mcp_game_response"
+
+	# Clean our own stale response (another editor's may be pending there).
+	remove_ipc_file_if_owned(response_path)
+
+	# Write request, tagged so a late reply from a command that already timed
+	# out is recognised and discarded instead of being read as this one's.
+	_game_command_seq += 1
+	var request_id := "%d-%d" % [Time.get_ticks_msec(), _game_command_seq]
+	var request_data := JSON.stringify({"command": command, "params": params, "request_id": request_id, "editor_pid": OS.get_process_id()})
+	var pub_err := await publish_ipc_exclusive(request_path, request_data, Time.get_ticks_msec() + 2000, true, session)
+	if pub_err == ERR_UNAVAILABLE:
+		return error(-32000, "The game stopped or restarted before this command could be sent", {"suggestion": "Nothing was sent. Retry against the running game."})
+	if pub_err == ERR_BUSY:
+		return error(-32000, "Another editor's game request is still pending in this user:// directory", {"suggestion": "Retry shortly."})
+	if pub_err != OK:
+		return error_internal("Could not create game request file: %s" % error_string(pub_err))
+
+	# Poll for response against the monotonic clock: counting timer ticks
+	# stretched the wait far past timeout_sec whenever the editor itself was
+	# slow (low frame rate, a long script), keeping the command lock held.
+	var deadline_ms := Time.get_ticks_msec() + int(timeout_sec * 1000.0)
+	# A restart keeps is_playing_scene() true, but the game this request went
+	# to is gone and will never answer; stop waiting (and release the lock)
+	# as soon as the play session changes.
+	while Time.get_ticks_msec() < deadline_ms:
+		await get_tree().create_timer(0.1).timeout
+		if _own_response_ready(response_path):
+			break
+		if session != _play_session_gen:
+			return error(-32000, "The game was restarted before it answered this command")
+		if not ei.is_playing_scene():
+			if FileAccess.file_exists(request_path):
+				DirAccess.remove_absolute(request_path)
+			return error(-32000, "Game stopped during command execution")
+
+	var halted := {}
+	if not _own_response_ready(response_path):
+		halted = where_game_is_halted()
+		# Try to auto-resume the debugger (runtime error may have paused the
+		# game), with a fixed 2 s of wall-clock grace.
+		if ei.is_playing_scene():
+			try_debugger_continue()
+			var retry_deadline_ms := Time.get_ticks_msec() + 2000
+			while Time.get_ticks_msec() < retry_deadline_ms:
+				await get_tree().create_timer(0.1).timeout
+				if _own_response_ready(response_path):
+					break
+				if session != _play_session_gen:
+					return error(-32000, "The game was restarted before it answered this command")
+
+	if not _own_response_ready(response_path):
+		if FileAccess.file_exists(request_path):
+			DirAccess.remove_absolute(request_path)
+		return build_timeout_error(timeout_sec, halted)
+
+	# Read response
+	var file := FileAccess.open(response_path, FileAccess.READ)
+	if file == null:
+		return error_internal("Could not read game response file")
+	var text := file.get_as_text()
+	file.close()
+	DirAccess.remove_absolute(response_path)
+
+	var parsed = JSON.parse_string(text)
+	if parsed == null or not parsed is Dictionary:
+		return error_internal("Invalid response JSON from game")
+
+	var reply_id := str(parsed.get("request_id", ""))
+	if not reply_id.is_empty() and reply_id != request_id:
+		return error_internal(
+			"Discarded a stale game response belonging to an earlier command. Retry this one."
+		)
+
+	# Transport bookkeeping, not part of the result.
+	parsed.erase("editor_pid")
+	parsed.erase("request_id")
+
+	if parsed.has("error"):
+		if not halted.is_empty():
+			# The answer alone ("expired") does not say why it came so late.
+			return error(-32000, "%s. The debugger had stopped the game (%s). It was told to go on." % [str(parsed["error"]).trim_suffix("."), describe_stop(halted)], {
+				"stopped_at": halted,
+				"suggestion": "Try again. If it stops again, fix the script, then call stop_scene and play_scene.",
+			})
+		return error(-32000, str(parsed["error"]))
+
+	return success(parsed)
+
+
+func is_shader_resource_path(path: String) -> bool:
+	var ext := path.get_extension().to_lower()
+	return ext == "gdshader" or ext == "gdshaderinc" or ext == "shader"
+
+
+func is_text_resource_open_in_script_editor(path: String) -> bool:
+	var target := normalize_project_path(path)
+	if target.is_empty():
+		return false
+	if is_shader_resource_path(target) and ResourceLoader.has_cached(target):
+		return true
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor == null:
+		return false
+	for open_resource in script_editor.get_open_scripts():
+		if open_resource is Resource:
+			var resource_path := normalize_project_path((open_resource as Resource).resource_path)
+			if paths_match(resource_path, target):
+				return true
+	return false
+
+
+func guard_text_resource_write(path: String, force: bool) -> Dictionary:
+	if not force and is_text_resource_open_in_script_editor(path):
+		return error_conflict(
+			"Refusing to write open text resource '%s' outside the script editor state" % normalize_project_path(path),
+			{
+				"path": normalize_project_path(path),
+				"suggestion": "Close the file in Godot's script editor or pass force=true to overwrite it deliberately.",
+			}
+		)
+	return {}
+
+
+## Marks the edited scene dirty after a change that bypassed undo/redo.
+##
+## Godot 4.6 added EditorInterface.set_object_edited()/is_object_edited(), but
+## they only toggle a per-object "edited" flag: measured on 4.7.2, calling
+## set_object_edited(scene_root, true) leaves get_unsaved_scenes() empty,
+## while mark_scene_as_unsaved() adds the scene to it. The flag therefore does
+## not make the scene savable-dirty, so this helper keeps using
+## mark_scene_as_unsaved() on every version.
+func mark_current_scene_unsaved() -> void:
+	if EditorInterface.has_method("mark_scene_as_unsaved"):
+		EditorInterface.mark_scene_as_unsaved()
+
+
+## ── Version-gated editor APIs ─────────────────────────────────────────────
+## Several editor queries only exist on newer Godot versions. The addon must
+## still parse on 4.5, so these are always reached through has_method()/call()
+## rather than referenced statically: a static call to a method the running
+## engine lacks is a parse error that takes down the whole command file.
+
+func get_godot_version_string() -> String:
+	return str(Engine.get_version_info().get("string", "unknown"))
+
+
+## Error for a tool whose editor API is newer than the running Godot.
+## -32601 matches the router's "method not found": the capability does not
+## exist here, which is different from a bad parameter or a failed call.
+func error_requires_godot(tool_name: String, min_version: String) -> Dictionary:
+	var running := get_godot_version_string()
+	return error(-32601, "%s requires Godot %s+ (running %s)" % [tool_name, min_version, running], {
+		"required_version": min_version,
+		"running_version": running,
+	})
+
+
+## Paths of open scenes with unsaved changes (EditorInterface.get_unsaved_scenes,
+## Godot 4.7+). Returns null when this Godot cannot tell; null means unknown,
+## never "nothing is unsaved".
+func get_unsaved_scene_paths() -> Variant:
+	if not EditorInterface.has_method("get_unsaved_scenes"):
+		return null
+	var paths: Array = []
+	for scene_path: String in EditorInterface.call("get_unsaved_scenes"):
+		paths.append(normalize_project_path(scene_path) if not scene_path.is_empty() else scene_path)
+	return paths
+
+
+## Paths of scripts whose script-editor buffer holds unsaved edits
+## (ScriptEditor.get_unsaved_files, Godot 4.7+). Returns null when this Godot
+## cannot tell. Older versions have no reliable way to ask: the only signal
+## is the "(*)" decoration in the script list UI, which is not an API.
+func get_unsaved_script_paths() -> Variant:
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor == null or not script_editor.has_method("get_unsaved_files"):
+		return null
+	var paths: Array = []
+	for file_path: String in script_editor.call("get_unsaved_files"):
+		paths.append(normalize_project_path(file_path) if not file_path.is_empty() else file_path)
+	return paths
+
+
+## true / false when the script editor can say whether `path` has unsaved
+## buffer edits (Godot 4.7+), null when it cannot.
+func is_script_unsaved_in_editor(path: String) -> Variant:
+	var unsaved: Variant = get_unsaved_script_paths()
+	if unsaved == null:
+		return null
+	var target := normalize_project_path(path)
+	for unsaved_path: String in unsaved:
+		if paths_match(unsaved_path, target):
+			return true
+	return false
+
+
+## Reloads the script editor's open buffers from disk
+## (ScriptEditor.reload_open_files, Godot 4.7+). Returns false when the API
+## is missing. Measured on 4.7.2: only buffers WITHOUT unsaved edits are
+## refreshed; a modified buffer keeps its content.
+## Pairs each open script tab's editor with its Script, as
+## [{"editor": ScriptEditorBase, "script": Script, "path": String}].
+##
+## get_open_script_editors() also returns TextEditor tabs (JSON, .txt, .cfg…)
+## while get_open_scripts() lists Scripts only, so pairing the two arrays by
+## index shifted every script after a text tab onto the wrong editor. Only
+## ScriptTextEditor tabs edit Scripts, in the same order as
+## get_open_scripts(). If the counts still disagree, nothing is paired rather
+## than risking a wrong attribution.
+func get_open_script_editor_pairs() -> Array:
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor == null:
+		return []
+	var editors: Array = []
+	for e in script_editor.get_open_script_editors():
+		if e != null and e.get_class() == "ScriptTextEditor":
+			editors.append(e)
+	var scripts: Array = script_editor.get_open_scripts()
+	if editors.size() != scripts.size():
+		return []
+	var pairs: Array = []
+	for i in scripts.size():
+		var script: Variant = scripts[i]
+		var path := ""
+		if script is Resource:
+			path = (script as Resource).resource_path
+		pairs.append({"editor": editors[i], "script": script, "path": path})
+	return pairs
+
+
+## Buffers whose save was verified to have FAILED, as {path: md5 of the
+## buffer text at that time}. Godot clears the modified flag anyway, so from
+## then on nothing in the engine protects those edits: a reload (auto reload
+## on external change, reload_open_files) would replace them with the older
+## disk contents. Static so every command file sees the same registry.
+static var _failed_save_buffers := {}
+
+
+## Scenes whose last save_all verifiably failed, with the file's md5 at the
+## time: {path: md5}. An entry lasts until the file changes on disk.
+static var _failed_scene_saves := {}
+
+
+## Drops failed-save records that no longer apply: the scene was closed
+## (its edits discarded) or its file changed on disk.
+func _prune_failed_scene_saves() -> void:
+	var open_now: Array = []
+	for op in EditorInterface.get_open_scenes():
+		open_now.append(normalize_project_path(str(op)))
+	for sp: String in _failed_scene_saves.keys():
+		if not open_now.has(normalize_project_path(sp)) or not FileAccess.file_exists(sp) or FileAccess.get_md5(sp) != _failed_scene_saves[sp]:
+			_failed_scene_saves.erase(sp)
+
+
+## Remembers that saving these scripts failed while their buffers held the
+## current text (see _failed_save_buffers).
+func record_failed_script_saves(paths: Array) -> void:
+	for p in paths:
+		var path := normalize_project_path(str(p))
+		var buffer: Variant = get_script_buffer_text(path)
+		if buffer is String:
+			_failed_save_buffers[path] = (buffer as String).md5_text()
+
+
+## Call right before any save that may also write script buffers (including
+## starting a game, which saves first when "save before running" is on)
+## (Godot's
+## scene save runs the script editor's save): registers every buffer whose
+## edits are not on disk as protected, because a failed write clears
+## Godot's modified flag and a later reload would then replace the edits.
+## Buffers that do get written drop out of the registry on their own.
+func protect_script_buffers_before_save() -> void:
+	var to_protect: Array = get_buffers_differing_from_disk()
+	var unsaved: Variant = get_unsaved_script_paths()
+	if unsaved is Array:
+		for s in unsaved:
+			if not str(s).contains("::") and not to_protect.has(s):
+				to_protect.append(s)
+	record_failed_script_saves(to_protect)
+
+
+## Scripts whose buffers still hold edits from a failed save. Protection
+## lasts until the buffer matches disk (the edits were saved) or the script
+## is closed. Further edits do not end it: undo can return the buffer to the
+## text Godot wrongly marked as saved, and edits on top are just as unsaved.
+func get_protected_unsaved_buffers() -> Array:
+	var out: Array = []
+	var differing := get_buffers_differing_from_disk()
+	for path: String in _failed_save_buffers.keys():
+		var buffer: Variant = get_script_buffer_text(path)
+		if buffer is String and differing.has(path):
+			out.append(path)
+		else:
+			_failed_save_buffers.erase(path)
+	return out
+
+
+## File-backed scripts open in the script editor whose buffer text differs
+## from the file on disk (line endings ignored). Godot's own modified flag is
+## not enough: it is cleared even when a save fails (read-only file, verified
+## on 4.7.2), leaving edits that exist only in the buffer. Built-in scripts
+## ("scene.tscn::GDScript_x") are skipped; they live inside their scene.
+func get_buffers_differing_from_disk() -> Array:
+	var out: Array = []
+	for pair: Dictionary in get_open_script_editor_pairs():
+		var path: String = pair["path"]
+		if path.is_empty() or path.contains("::"):
+			continue
+		var base_editor: Control = (pair["editor"] as ScriptEditorBase).get_base_editor()
+		if not base_editor is TextEdit:
+			continue
+		var buffer := (base_editor as TextEdit).text.replace("\r\n", "\n")
+		var disk := FileAccess.get_file_as_string(path).replace("\r\n", "\n") if FileAccess.file_exists(path) else ""
+		if buffer != disk:
+			out.append(normalize_project_path(path))
+	return out
+
+
+## The script editor's buffer text for `path`, or null when the script is not
+## open (or its tab cannot be identified).
+func get_script_buffer_text(path: String) -> Variant:
+	var target := normalize_project_path(path)
+	var pairs := get_open_script_editor_pairs()
+	# On Linux Player.gd and player.gd are two files: the same spelling first.
+	var exact := pairs.filter(func(pair: Dictionary) -> bool: return not (pair["path"] as String).is_empty() and normalize_project_path(pair["path"]) == target)
+	for pair: Dictionary in pairs if exact.is_empty() else exact:
+		if (pair["path"] as String).is_empty() or not paths_match(normalize_project_path(pair["path"]), target):
+			continue
+		var base_editor: Control = (pair["editor"] as ScriptEditorBase).get_base_editor()
+		if base_editor is TextEdit:
+			return (base_editor as TextEdit).text
+		return null
+	return null
+
+
+func reload_script_editor_buffers() -> bool:
+	var script_editor := EditorInterface.get_script_editor()
+	if script_editor == null or not script_editor.has_method("reload_open_files"):
+		return false
+	script_editor.call("reload_open_files")
+	return true
+
+
+func add_child_with_undo(parent: Node, child: Node, root: Node, action_name: String) -> void:
+	var undo_redo := get_undo_redo()
+	undo_redo.create_action(action_name)
+	undo_redo.add_do_method(parent, "add_child", child, true)
+	undo_redo.add_do_method(child, "set_owner", root)
+	undo_redo.add_do_reference(child)
+	undo_redo.add_undo_method(parent, "remove_child", child)
+	undo_redo.commit_action()
+
+
+## Sets a property to what the caller sent, as one undo step. Nothing changes and
+## no undo step is made when the value cannot be read or the object does not take
+## it. {error} (a response to return), or {old, value, note}.
+func set_value_with_undo(target: Object, property: String, raw: Variant, action_name: String) -> Dictionary:
+	var done := ValueParser.assign(target, property, raw, get_edited_root())
+	if not done["ok"]:
+		return {"error": error_invalid_params("Nothing was changed. " + done["error"])}
+	record_values_with_undo([{"target": target, "property": property, "old": done["old"], "value": done["value"]}], action_name)
+	return done
+
+
+## One undo step for values that are set already: [{target, property, old, value}].
+func record_values_with_undo(changes: Array, action_name: String) -> void:
+	var undo_redo := get_undo_redo()
+	undo_redo.create_action(action_name)
+	for change: Dictionary in changes:
+		undo_redo.add_do_property(change["target"], change["property"], change["value"])
+		undo_redo.add_undo_property(change["target"], change["property"], change["old"])
+		if change["value"] is Resource:
+			undo_redo.add_do_reference(change["value"])
+		if change["old"] is Resource:
+			undo_redo.add_undo_reference(change["old"])
+	undo_redo.commit_action(false)
+
+
+## Refuses parameters that cannot be read: {name: type}. Returns {} when all the
+## given ones can. Call it before anything is made.
+func guard_values(params: Dictionary, types: Dictionary) -> Dictionary:
+	for key: String in types:
+		if params.has(key):
+			var one := ValueParser.convert_value(params[key], types[key])
+			if not one["ok"]:
+				return error_invalid_params("Nothing was changed. %s: %s" % [key, one["error"]])
+	return {}
+
+
+## String literals of C# and shaders, for a regular expression.
+const STRINGS_IN_CODE := "\"\"\"[\\s\\S]*?\"\"\"|'''[\\s\\S]*?'''|\"(?:\\\\[\\s\\S]|[^\"\\\\\\n])*\"|'(?:\\\\[\\s\\S]|[^'\\\\\\n])*'"
+## The same for GDScript, where a string may go over several lines.
+const STRINGS_IN_GDSCRIPT := "\"\"\"(?:[^\"\\\\]++|\\\\[\\s\\S]|\"(?!\"\"))*+\"\"\"|'''(?:[^'\\\\]++|\\\\[\\s\\S]|'(?!''))*+'''|\"(?:[^\"\\\\]++|\\\\[\\s\\S])*+\"|'(?:[^'\\\\]++|\\\\[\\s\\S])*+'"
+## Put before a pattern for GDScript: what stands inside a string is no code.
+const NOT_IN_STRINGS := "(?:" + STRINGS_IN_GDSCRIPT + ")(*SKIP)(*FAIL)|"
+## @tool, @icon("res://a.svg") and others, before class_name or extends.
+const ANNOTATIONS := "(?:@\\w+\\s*(?:\\((?:[^\"')]|\"[^\"]*\"|'[^']*')*\\))?\\s*)*"
+## A complete path in load(): it starts at res://. In preload() and extends it
+## starts at the folder of the script. The load() of any object is found:
+## see resource_loads_in().
+const LOAD_IN_CODE := NOT_IN_STRINGS + "\\bload\\s*\\(\\s*r?(?|\"((?:\\\\.|[^\"\\\\:\\n])+)\"|'((?:\\\\.|[^'\\\\:\\n])+)')\\s*[,)]"
+## Godot's two ways to load in C#; they start at res:// as well. Inside a string
+## the quotes are written as \" or "", so this does not match there.
+const LOAD_IN_CSHARP := "\\b(?:GD|ResourceLoader)\\s*\\.\\s*Load\\s*(?:<[^()\";]*>)?\\s*\\(\\s*@?\"((?:\\\\.|[^\"\\\\:\\n])+)\"\\s*[,)]"
+const PRELOAD_IN_CODE := NOT_IN_STRINGS + "(?m)(?:\\bpreload\\s*\\(\\s*r?(?|\"((?:\\\\.|[^\"\\\\:\\n])+)\"|'((?:\\\\.|[^'\\\\:\\n])+)')\\s*\\)|^\\s*" + ANNOTATIONS + "(?:class(?:_name)?\\s+\\w+\\s+)?extends\\s+r?(?|\"((?:\\\\.|[^\"\\\\:\\n])+)\"|'((?:\\\\.|[^'\\\\:\\n])+)'))"
+
+
+## The matches of LOAD_IN_CODE that load a resource: load() and ResourceLoader.load();
+## with_aliases: also that of a variable that was given ResourceLoader before.
+## The load() of another object, such as a ConfigFile or an Image, reads from
+## somewhere else. `code` is without its comments.
+static func resource_loads_in(code: String, with_aliases: bool) -> Array:
+	var object := RegEx.create_from_string("(?:\\b(self)\\s*\\.\\s*)?(\\w*)\\s*\\.\\s*$")
+	var known := {}  # what is read once for all calls
+	var out: Array = []
+	for hit: RegExMatch in RegEx.create_from_string(LOAD_IN_CODE).search_all(code):
+		var start := maxi(hit.get_start() - 100, 0)
+		var of := object.search(code.substr(start, hit.get_start() - start))
+		if of == null or of.get_string(2) == "ResourceLoader" or (with_aliases and _is_resource_loader(of.get_string(2), not of.get_string(1).is_empty(), code, hit.get_start(), known)):
+			out.append(hit)
+	return out
+
+
+## Goes by what the variable was given last in the same function above `at`, else
+## by what the member of this name is given anywhere.
+static func _is_resource_loader(variable: String, of_self: bool, code: String, at: int, known: Dictionary) -> bool:
+	if variable.is_empty():
+		return false
+	var value := "\\s*(?::\\s*[\\w.]*\\s*)?=(?!=)\\s*([^;\\n]*)"
+	if not known.has("functions"):
+		known["functions"] = RegEx.create_from_string(NOT_IN_STRINGS + "(?m)^[ \\t]*(?:static\\s+)?func\\b").search_all(code).map(func(m: RegExMatch) -> int: return m.get_start())
+	var functions: Array = known["functions"]
+	var index := functions.bsearch(at) - 1
+	if index >= 0 and not of_self:
+		var here := "%d %s" % [index, variable]
+		if not known.has(here):
+			var end: int = functions[index + 1] if index + 1 < functions.size() else code.length()
+			known[here] = RegEx.create_from_string(NOT_IN_STRINGS + ("(?<![.\\w])%s" + value + "|\\bfunc\\b[^\\n]*[(,]\\s*%s\\s*[:,)]") % [variable, variable]).search_all(code.substr(functions[index], end - functions[index]))
+		var last: RegExMatch = null
+		for given: RegExMatch in known[here]:
+			if given.get_start() + int(functions[index]) > at:
+				break
+			last = given
+		if last != null:
+			return last.get_string(1).strip_edges() == "ResourceLoader"
+	if not known.has("." + variable):
+		known["." + variable] = false
+		for given: RegExMatch in RegEx.create_from_string(NOT_IN_STRINGS + ("(?m)(?:^([ \\t]*)(?:@\\w+\\s+)*(?:static\\s+)?(?:var|const)\\s+|(?<!\\bvar )(?<!\\bconst )(?<![.\\w])|\\bself\\s*\\.\\s*)%s" + value) % variable).search_all(code):
+			if given.get_string(2).strip_edges() != "ResourceLoader":
+				continue
+			# An indented var is a member of an inner class, or only known in its function.
+			var before := functions.bsearch(given.get_start()) - 1
+			if given.get_string(1).is_empty() or before < 0 or not _is_line_of_function(code, functions[before], given.get_start(), given.get_string(1)):
+				known["." + variable] = true
+	return known["." + variable]
+
+
+## Does a line with this indentation belong to the function that starts at `from`?
+static func _is_line_of_function(code: String, from: int, at: int, indent: String) -> bool:
+	var between := code.substr(from, at - from)
+	var own := between.length() - between.lstrip(" \t").length()
+	return indent.length() > own and RegEx.create_from_string(NOT_IN_STRINGS + "(?m)^[ \\t]{0,%d}class\\b" % own).search(between) == null
+
+
+## The path that one of the patterns above has found. r"..." and @"..." mean what
+## stands in them.
+static func path_in_code(code: String, hit: RegExMatch) -> String:
+	var group := 1 if hit.get_start(1) >= 0 else 2  # extends has its own in PRELOAD_IN_CODE
+	var raw := hit.get_start(group) >= 2 and code[hit.get_start(group) - 2] in ["r", "@"]
+	return hit.get_string(group) if raw else hit.get_string(group).c_unescape()
+
+
+## Code without its comments; everything else stays where it is. sign: "#" for GDScript,
+## "//" for C# and shaders, which have /* */ as well. The // of res:// is no
+## comment, also where the strings cannot be told: $"{GD.Load("res://a.tres")}".
+static func code_without_comments(code: String, sign: String) -> String:
+	# Strings are matched first: what looks like a comment in them is none.
+	var strings := STRINGS_IN_GDSCRIPT if sign == "#" else STRINGS_IN_CODE
+	if sign == "//":
+		strings = "@\"(?:\"\"|[^\"])*\"|" + strings
+	var comments := "#[^\\n]*" if sign == "#" else "(?<!\"res:)(?<!\"uid:)(?<!\"user:)(?<!\"http:)(?<!\"https:)//[^\\n]*|/\\*[\\s\\S]*?(?:\\*/|\\z)"
+	var out: PackedStringArray = []
+	var done := 0
+	var letters := RegEx.create_from_string("[^\\n]")
+	for hit: RegExMatch in RegEx.create_from_string(strings + "|(" + comments + ")").search_all(code):
+		if hit.get_start(1) < 0:
+			continue
+		out.append(code.substr(done, hit.get_start() - done))
+		out.append(letters.sub(hit.get_string(), " ", true))
+		done = hit.get_end()
+	out.append(code.substr(done))
+	return "".join(out)
+
+
+## Refuses a parameter that is not a whole number of at least `least`.
+func guard_whole(params: Dictionary, key: String, least: int) -> Dictionary:
+	var blocked := guard_values(params, {key: TYPE_INT})
+	if blocked.is_empty() and params.has(key) and int(optional_value(params, key, TYPE_INT, least)) < least:
+		return error_invalid_params("Nothing was changed. %s must be %d or more, not %s" % [key, least, str(params[key])])
+	return blocked
+
+
+## The value of a parameter as a Godot type; guard_values() refuses bad ones first.
+func optional_value(params: Dictionary, key: String, type: int, default: Variant) -> Variant:
+	if not params.has(key):
+		return default
+	var one := ValueParser.convert_value(params[key], type)
+	return one["value"] if one["ok"] else default
+
+
+func set_property_with_undo(target: Object, property: String, new_value: Variant, action_name: String) -> void:
+	var old_value: Variant = target.get(property)
+	var undo_redo := get_undo_redo()
+	undo_redo.create_action(action_name)
+	undo_redo.add_do_property(target, property, new_value)
+	if new_value is Resource:
+		undo_redo.add_do_reference(new_value)
+	undo_redo.add_undo_property(target, property, old_value)
+	if old_value is Resource:
+		undo_redo.add_undo_reference(old_value)
+	undo_redo.commit_action()
+
+
+## ── Game-command timeout diagnostics ──────────────────────────────────────────
+## Shared by the file-IPC `_send_game_command` helpers (runtime/test commands).
+## The goal is to never tell the agent "the game isn't running / autoload missing"
+## when the game IS running and merely paused by a runtime error.
+
+## Locate the editor's ScriptEditorDebugger node (BFS from base control).
+func _find_script_editor_debugger() -> Node:
+	var base := EditorInterface.get_base_control()
+	if base == null:
+		return null
+	var queue: Array[Node] = [base]
+	while not queue.is_empty():
+		var node := queue.pop_front()
+		if node.get_class() == "ScriptEditorDebugger":
+			return node
+		for child in node.get_children():
+			queue.append(child)
+	return null
+
+
+## Look up an editor theme icon by name (locale-independent), or null.
+func _get_editor_icon(icon_name: String) -> Texture2D:
+	var base := EditorInterface.get_base_control()
+	if base != null and base.has_theme_icon(icon_name, "EditorIcons"):
+		return base.get_theme_icon(icon_name, "EditorIcons")
+	return null
+
+
+## Find the debugger "Continue" button without relying on UI text.
+## The editor is translated, so matching tooltip/label text breaks for
+## non-English editors (issue #34: Italian → "Continua"). Match by the editor
+## theme icon "DebugContinue" first, falling back to the English text only if
+## the icon can't be resolved.
+func _find_debugger_continue_button() -> Button:
+	var dbg := _find_script_editor_debugger()
+	if dbg == null:
+		return null
+	var continue_icon := _get_editor_icon("DebugContinue")
+	var fallback: Button = null
+	var inner: Array[Node] = [dbg]
+	while not inner.is_empty():
+		var n := inner.pop_front()
+		if n is Button:
+			var b := n as Button
+			if continue_icon != null and b.icon == continue_icon:
+				return b
+			if b.tooltip_text == "Continue":
+				fallback = b
+		for c in n.get_children():
+			inner.append(c)
+	return fallback
+
+
+## True when the running game is halted at a breakpoint or runtime error
+## (the debugger's "Continue" button is present and enabled).
+func is_debugger_paused() -> bool:
+	var btn := _find_debugger_continue_button()
+	return btn != null and not btn.disabled
+
+
+## Recent runtime errors from the debugger's list, so a timeout caused by a
+## script error can report the actual cause inline.
+func collect_debugger_errors(max_errors: int = 10) -> Array:
+	var out: Array = []
+	# Not preloaded: that script extends this one.
+	var tree: Tree = load("res://addons/godot_mcp/commands/runtime_commands.gd").debugger_error_tree(_find_script_editor_debugger())
+	var root_item := tree.get_root() if tree != null else null
+	for item: TreeItem in (root_item.get_children() if root_item != null else []):
+		var msg := ("%s %s" % [item.get_text(0).strip_edges(), item.get_text(1).strip_edges()]).strip_edges()
+		if not msg.is_empty() and out.size() < max_errors:
+			out.append(msg)
+	return out
+
+
+## Where the debugger holds the game: {reason, file, function, line}, {} while it
+## runs. "reason" alone when the place is not known (yet).
+func where_game_is_halted() -> Dictionary:
+	if not is_debugger_paused():
+		return {}
+	# Not preloaded: that script extends this one.
+	var stop: Dictionary = load("res://addons/godot_mcp/commands/runtime_commands.gd").read_stop(_find_script_editor_debugger())
+	stop.erase("frames")
+	if str(stop.get("reason", "")).is_empty():
+		stop["reason"] = "a script error or a breakpoint"
+	return stop
+
+
+func describe_stop(stop: Dictionary) -> String:
+	var text := str(stop["reason"]).trim_suffix(".")
+	if not str(stop.get("file", "")).is_empty():
+		text += ", at %s:%d" % [stop["file"], stop["line"]]
+		if not str(stop.get("function", "")).is_empty():
+			text += " in %s()" % stop["function"]
+	return text
+
+
+## The answer when the debugger holds the game, so that it cannot do `what`.
+func error_game_halted(what: String, stop: Dictionary) -> Dictionary:
+	var data := {"game_running": true, "debugger_paused": true, "stopped_at": stop}
+	var runtime_errors := collect_debugger_errors(10)
+	if not runtime_errors.is_empty():
+		data["runtime_errors"] = runtime_errors
+	data["suggestion"] = "This is not a connection problem. Fix the script, then call stop_scene and play_scene. get_editor_errors has the full list. At a breakpoint, the person at the editor can press Continue."
+	return error(-32000, "%s: the debugger has stopped the game (%s)" % [what, describe_stop(stop)], data)
+
+
+## Press the debugger "Continue" button to resume a paused game process.
+func try_debugger_continue() -> void:
+	var btn := _find_debugger_continue_button()
+	if btn != null and not btn.disabled:
+		btn.emit_signal("pressed")
+		push_warning("[MCP] Auto-resumed debugger after runtime error")
+
+
+## Build an accurate error for a file-IPC game-command timeout.
+## Distinguishes "game not running" from "game running but unresponsive
+## (likely paused by a runtime error / breakpoint)" so callers aren't misled
+## into thinking the MCP connection is dead or the autoload is missing.
+## halted: where the debugger held it before it was told to go on.
+func build_timeout_error(timeout_sec: float, halted: Dictionary = {}) -> Dictionary:
+	# Re-check play state at the moment we give up.
+	if not get_editor().is_playing_scene():
+		return error(
+			-32000,
+			"Game command timed out after %.1fs and the game process is no longer running." % timeout_sec,
+			{
+				"game_running": false,
+				"suggestion": "The scene stopped. Call play_scene to start it again before sending runtime commands.",
+			}
+		)
+
+	# The game IS running. Figure out *why* it didn't answer.
+	var paused := is_debugger_paused()
+	var runtime_errors := collect_debugger_errors(10)
+	var data := {
+		"game_running": true,
+		"debugger_paused": paused,
+	}
+	if not runtime_errors.is_empty():
+		data["runtime_errors"] = runtime_errors
+	if not halted.is_empty():
+		data["stopped_at"] = halted
+
+	var msg: String
+	if paused or not halted.is_empty() or not runtime_errors.is_empty():
+		msg = ("Game command timed out after %.1fs, but the game IS running. " % timeout_sec) \
+			+ ("A runtime/script error paused the scene, so it could not respond to the command." if halted.is_empty() else "The debugger had stopped it (%s), so it could not respond to the command." % describe_stop(halted))
+		data["suggestion"] = "This is NOT a connection or autoload problem. Fix the error in 'runtime_errors' " \
+			+ "(or call get_editor_errors for the full list), then retry. The debugger was auto-resumed; " \
+			+ "if errors persist, call stop_scene then play_scene to restart cleanly."
+	else:
+		msg = ("Game command timed out after %.1fs. The game is running but did not respond in time." % timeout_sec)
+		data["suggestion"] = "The MCP server connection is fine and the game is running. The command may be slow " \
+			+ "or the game may be busy/blocked. Retry with a longer timeout, and call get_editor_errors to check " \
+			+ "for runtime errors. In rare cases (custom projects) verify the MCPGameInspector autoload is active."
+	return error(-32000, msg, data)
+
+
+## ── Verified text-file writes ──────────────────────────────────────────────
+## edit_script / create_script / edit_shader / create_shader used to report
+## success from having *called* store_string() without ever looking at the
+## file again. When something else overwrote the file right after the write
+## (a second MCP session talking to the same editor through another server
+## port, a stale duplicate tool call, an editor-side buffer save), the edit
+## silently vanished even though the caller had been told it landed. These
+## helpers turn that silent loss into a loud error or a logged diagnosis.
+
+## One gate per normalized path: while a gate exists and is not done, other
+## writers wait. Static so the script and shader command instances share it.
+static var _text_write_gates: Dictionary = {}
+## Last md5 this addon wrote per normalized path, so a delayed persistence
+## check knows whether a newer MCP write has already replaced its content.
+static var _last_text_write_md5: Dictionary = {}
+
+
+## Runs `op` (a Callable returning a result Dictionary) exclusively per file
+## path. Several MCP sessions can be attached to one editor at once — each
+## through its own server port — and their commands run as overlapping
+## coroutines, so two read-modify-write cycles on the same file can
+## interleave into a lost update. Awaiting this lets one caller's
+## read-to-write section finish before the next one starts.
+func run_path_serialized(path: String, op: Callable) -> Dictionary:
+	var key := normalize_project_path(path).to_lower()
+	var lock_waited := 0.0
+	while _text_write_gates.has(key) and not _text_write_gates[key]["done"]:
+		# A handler that dies mid-run would leave its gate closed forever;
+		# time out and proceed loudly rather than queueing every future
+		# write of this file behind a dead gate.
+		if lock_waited >= 10.0:
+			push_warning("[MCP] Waited %.0fs for the previous write to '%s' to finish; proceeding anyway." % [lock_waited, key])
+			break
+		await get_tree().create_timer(0.05).timeout
+		lock_waited += 0.05
+	var gate := {"done": false}
+	_text_write_gates[key] = gate
+	var result: Dictionary = await op.call()
+	gate["done"] = true
+	if _text_write_gates.get(key) == gate:
+		_text_write_gates.erase(key)
+	return result
+
+
+## Reads the file back and compares it against the content that was just
+## written. Returns {} when the bytes on disk match, or an error dictionary
+## carrying the md5 evidence when they do not. by_us: false when the content was
+## only read and written again, so it may be somebody else's.
+func verify_text_write(path: String, expected: String, what: String, by_us: bool = true) -> Dictionary:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return error_internal(
+			"%s: the file cannot be read back after writing it: %s" % [what, error_string(FileAccess.get_open_error())]
+		)
+	var on_disk := file.get_as_text()
+	file.close()
+	if on_disk == expected:
+		if by_us:
+			_last_written[normalize_project_path(path)] = expected.sha256_text()
+		return {}
+	return error(
+		-32003,
+		"%s: what is on disk does not match what was just written — the edit did not persist." % what,
+		{
+			"path": normalize_project_path(path),
+			"md5_expected": expected.md5_text(),
+			"md5_on_disk": on_disk.md5_text(),
+			"suggestion": "Another writer overwrote the file immediately (a parallel MCP session on a second server port, a stale duplicate tool call, or an editor buffer save). Re-read the file, reapply the edit once, and check again.",
+		}
+	)
+
+
+## Fire-and-forget delayed re-check: reads the file again ~5s after the edit
+## was reported and, when it no longer matches, logs the md5 evidence to the
+## editor Output so a late overwrite still leaves a trace. Call it without
+## await; the tool response must not wait on it.
+func watch_text_persistence(path: String, expected_md5: String, what: String) -> void:
+	var key := normalize_project_path(path).to_lower()
+	_last_text_write_md5[key] = expected_md5
+	await get_tree().create_timer(5.0).timeout
+	# A later MCP write to the same file supersedes this check; the normal
+	# create_script -> edit_script sequence must not be reported as a lost edit.
+	if _last_text_write_md5.get(key, "") != expected_md5:
+		return
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		push_warning("[MCP] %s: '%s' can no longer be read ~5s after writing it." % [what, normalize_project_path(path)])
+		return
+	var disk_md5 := file.get_as_text().md5_text()
+	file.close()
+	if disk_md5 != expected_md5:
+		# A warning, not an error: the file legitimately changes whenever the
+		# user or a later tool call edits it within these 5s. The md5 pair is
+		# what makes a genuinely lost edit diagnosable after the fact.
+		push_warning(
+			"[MCP] %s: '%s' changed within ~5s of the edit being reported as written (md5 %s -> %s). If nothing else was supposed to touch it, look for a second writer: a parallel MCP session on another server port, a stale duplicate tool call, or an editor buffer save." % [what, normalize_project_path(path), expected_md5, disk_md5]
+		)
+
+
+## Writes `text` to an IPC file so the reader can never see it half-written:
+## the content goes to a uniquely named temp file first and is then renamed
+## onto `path`. A reader polling `path` (the game, or the editor for
+## responses) otherwise could open it between open() and store_string()
+## and consume empty or partial JSON.
+static func write_file_atomic(path: String, text: String, clobber: bool = true) -> Error:
+	var tmp := "%s.tmp_%d_%d" % [path, OS.get_process_id(), Time.get_ticks_usec()]
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
+	if f == null:
+		return FileAccess.get_open_error()
+	f.store_string(text)
+	f.close()
+	if FileAccess.file_exists(path):
+		if not clobber:
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp))
+			return ERR_ALREADY_EXISTS
+		# rename onto an existing file fails on Windows
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	var err := DirAccess.rename_absolute(ProjectSettings.globalize_path(tmp), ProjectSettings.globalize_path(path))
+	if err != OK:
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(tmp))
+	elif path.begins_with("res://"):
+		_last_written[path.simplify_path()] = text.sha256_text()
+	return err
+
+
+## Cross-process lock for one IPC channel, shared by every editor using this
+## user:// directory. Directory creation is the only atomic "create if
+## absent" Godot offers (make_dir fails with ERR_ALREADY_EXISTS), so the lock
+## is a directory holding an owner file. A lock whose owner file is older
+## than 5 s is left over from a crashed writer and is broken.
+static func _try_acquire_ipc_lock(lock_path: String) -> bool:
+	var g := ProjectSettings.globalize_path(lock_path)
+	var owner := lock_path + "/owner"
+	if DirAccess.make_dir_absolute(g) == OK:
+		var f := FileAccess.open(owner, FileAccess.WRITE)
+		if f == null:
+			# Cannot mark ownership: give the lock back rather than holding
+			# one another writer could not tell from an abandoned one.
+			DirAccess.remove_absolute(g)
+			return false
+		f.store_string(_ipc_lock_token())
+		f.close()
+		return true
+	# Held by someone. Break it only when clearly abandoned: an owner file,
+	# or (while a writer is still creating it) the directory itself, not
+	# touched for more than 5 s.
+	var stamp_path := owner if FileAccess.file_exists(owner) else lock_path
+	var modified := FileAccess.get_modified_time(stamp_path)
+	if modified <= 0 or int(Time.get_unix_time_from_system()) - modified <= 5:
+		return false
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(owner))
+	DirAccess.remove_absolute(g)
+	return false
+
+
+## Identifies this process as a lock owner.
+static func _ipc_lock_token() -> String:
+	return str(OS.get_process_id())
+
+
+static func _release_ipc_lock(lock_path: String) -> void:
+	# Only release a lock this process owns; a broken-and-retaken lock
+	# belongs to someone else now.
+	var owner := lock_path + "/owner"
+	if FileAccess.file_exists(owner) and FileAccess.get_file_as_string(owner) != _ipc_lock_token():
+		return
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(owner))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(lock_path))
+
+
+## Publishes `text` at `path` without ever replacing an unread file another
+## writer (another editor sharing user://) published in the meantime: the
+## absence check and the rename happen under the channel's cross-process
+## lock. `own_is_stale`: an existing file written by THIS editor is left over
+## (true for game requests, which this editor serialises) rather than
+## pending (false for input, where our own unread payload must survive).
+## Returns OK, ERR_BUSY (a foreign/pending file is still unread at the
+## deadline) or another error.
+func publish_ipc_exclusive(path: String, text: String, deadline_ms: int, own_is_stale: bool, session: int = -1) -> Error:
+	var lock_path := path + ".lock"
+	while Time.get_ticks_msec() < deadline_ms:
+		# The game this was meant for may be gone (stopped or restarted
+		# while we waited): never publish into a different session.
+		if session >= 0 and (session != _play_session_gen or not get_editor().is_playing_scene()):
+			return ERR_UNAVAILABLE
+		if FileAccess.file_exists(path):
+			if own_is_stale and _ipc_file_owner_pid(path) == OS.get_process_id():
+				if DirAccess.remove_absolute(ProjectSettings.globalize_path(path)) != OK:
+					return ERR_FILE_CANT_WRITE
+				continue
+		elif _try_acquire_ipc_lock(lock_path):
+			var err := OK
+			# Re-check everything under the lock: time may have passed.
+			if Time.get_ticks_msec() >= deadline_ms:
+				err = ERR_BUSY
+			elif session >= 0 and (session != _play_session_gen or not get_editor().is_playing_scene()):
+				err = ERR_UNAVAILABLE
+			elif FileAccess.file_exists(path):
+				err = ERR_ALREADY_EXISTS
+			else:
+				err = write_file_atomic(path, text, false)
+			_release_ipc_lock(lock_path)
+			if err == OK or err == ERR_UNAVAILABLE or (err != ERR_BUSY and err != ERR_ALREADY_EXISTS):
+				return err
+		await get_tree().create_timer(0.02).timeout
+	return ERR_BUSY
+
+
+## True when a game response exists and is addressed to this editor (or to
+## no one in particular). Another editor sharing user:// may be waiting for
+## the reply sitting there; reading it would discard their result.
+static func _own_response_ready(path: String) -> bool:
+	if not FileAccess.file_exists(path):
+		return false
+	var owner := _ipc_file_owner_pid(path)
+	return owner == 0 or owner == OS.get_process_id()
+
+
+## editor_pid recorded in an IPC file, or 0 when it has none.
+static func _ipc_file_owner_pid(path: String) -> int:
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if parsed is Dictionary and (parsed.get("editor_pid") is int or parsed.get("editor_pid") is float):
+		return int(parsed["editor_pid"])
+	return 0
+
+
+const INPUT_COMMANDS_PATH := "user://mcp_input_commands"
+
+## The requests whose input is looked at or handed to the game, the first one
+## first: {"host": the command object}. See find_problem() in input_commands.gd.
+static var _input_line: Array[Dictionary] = []
+
+
+static func _leave_input_line(me: Dictionary) -> void:
+	for i: int in range(_input_line.size() - 1, -1, -1):
+		if is_same(_input_line[i], me):
+			_input_line.remove_at(i)
+
+
+## Removes an IPC file this editor wrote (or one that names no writer).
+## Another editor sharing the user:// directory may have a pending payload
+## there; its file is left alone.
+static func remove_ipc_file_if_owned(path: String) -> void:
+	if not FileAccess.file_exists(path):
+		return
+	# Inspect and delete under the channel's lock: otherwise the game could
+	# consume our file and another editor publish a new one between the
+	# ownership check and the deletion, and we would delete theirs. Publishers
+	# hold the lock only for a write+rename, so a short wait suffices.
+	var lock_path := path + ".lock"
+	var locked := false
+	for _i in 40:
+		if _try_acquire_ipc_lock(lock_path):
+			locked = true
+			break
+		OS.delay_msec(5)
+	if not locked:
+		return  # busy: leave it; an unread file of ours is dropped next time
+	if FileAccess.file_exists(path):
+		var owner := _ipc_file_owner_pid(path)
+		if owner == 0 or owner == OS.get_process_id():
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path) if path.begins_with("user://") or path.begins_with("res://") else path)
+	_release_ipc_lock(lock_path)
+
+
+## Some editor operations stop a running game on their own (saving all
+## scenes does). Call with the playing state from before the operation: if
+## the game is gone now, end its session exactly like stop_scene does, so
+## writers waiting to publish into it give up and its unread input and
+## requests cannot reach the next game.
+func handle_implicit_stop(was_playing: bool) -> void:
+	if not was_playing or get_editor().is_playing_scene():
+		return
+	bump_play_session()
+	var dirs: Array = [OS.get_user_data_dir()]
+	var game_dir := get_game_user_dir()
+	if not dirs.has(game_dir):
+		dirs.append(game_dir)
+	for d: String in dirs:
+		remove_ipc_file_if_owned(d.path_join("mcp_input_commands"))
+		remove_ipc_file_if_owned(d.path_join("mcp_game_request"))
+		DirAccess.remove_absolute(d.path_join("mcp_game_view_%d" % OS.get_process_id()))  # see mcp_input_service.gd
+
+## Commands are dispatched with call_deferred (see websocket_server.gd), so a
+## handler starts while Godot is flushing the message queue. Editor calls that
+## show a progress dialog (saving a scene, starting a game, which may save
+## first) then log "Do not use progress dialog (task) while flushing the
+## message queue or using call_deferred()!" and 'Condition
+## "!tasks.has(p_task)"'. Await this before such calls: process_frame is
+## emitted from SceneTree::process outside the flush, so the rest of the
+## handler runs there. The handler still returns only after the call is done.
+func leave_message_queue_flush() -> void:
+	if is_inside_tree():
+		await get_tree().process_frame
+
+
+## Incremented by the plugin each time a game stops. A writer that waited
+## across a stop must not publish into the next session: the stop cleanup
+## has already run, so nothing would remove what it writes.
+static var _play_session_gen := 0
+
+
+static func bump_play_session() -> void:
+	_play_session_gen += 1
+
+
+## The one way to hand input to the running game (simulate_*, test
+## scenarios, stress tests). Refuses rather than overwriting input the game
+## has not read yet, stamps the payload with its write time (the game drops
+## payloads older than its own start, i.e. left over from an earlier play
+## session), and publishes it atomically.
+func write_input_payload(payload: Variant) -> Dictionary:
+	# Input is only ever written while a game runs; the plugin clears what a
+	# stopped game left unread (see plugin.gd), so nothing stale can reach
+	# the next play session.
+	if not get_editor().is_playing_scene():
+		return error(-32000, "No scene is currently playing", {"suggestion": "Use play_scene first"})
+	var session := _play_session_gen
+	var doc: Dictionary = (payload as Dictionary).duplicate() if payload is Dictionary else {"events": payload}
+	doc["written_unix"] = Time.get_unix_time_from_system()
+	# Lets cleanup tell this editor's pending input from another editor's
+	# when several share one user:// directory.
+	doc["editor_pid"] = OS.get_process_id()
+	# Wait (1 s) for the channel to be free, then publish without ever
+	# replacing unread input, ours or another editor's.
+	var me := {"host": self}
+	_input_line.push_front(me)
+	var err := await publish_ipc_exclusive(INPUT_COMMANDS_PATH, JSON.stringify(doc), Time.get_ticks_msec() + 1000, false, session)
+	_leave_input_line(me)
+	if err == ERR_UNAVAILABLE:
+		return error(-32000, "The game stopped before this input could be sent", {"suggestion": "Nothing was sent. Start the game again and retry."})
+	if err == ERR_BUSY:
+		return error(-32000, "The game has not read the previous input yet", {
+			"suggestion": "The game may be paused, stalled or not running. Retry once it is responsive; the earlier input is still pending and will be delivered first.",
+		})
+	if err != OK:
+		return error_internal("Failed to write input commands: %s" % error_string(err))
+	return {}
+
+
+## An id for an input payload whose delivery somebody waits for.
+func new_input_ack_id() -> String:
+	return "%d_%d" % [OS.get_process_id(), Time.get_ticks_usec()]
+
+
+## Waits until the game has confirmed the input sent with `ack_id`. False when
+## it did not in time, stopped, or was replaced by another one.
+func await_input_ack(ack_id: String, limit_sec: float) -> bool:
+	var ack_path := "user://mcp_input_ack_%s" % ack_id
+	var session := _play_session_gen
+	# Monotonic deadline: counting timer ticks stretched this wait to minutes
+	# in a slow editor, far past the server's own timeout.
+	var deadline_ms := Time.get_ticks_msec() + int(limit_sec * 1000.0)
+	while not FileAccess.file_exists(ack_path) and Time.get_ticks_msec() < deadline_ms:
+		if session != _play_session_gen or not get_editor().is_playing_scene():
+			break
+		await get_tree().create_timer(0.02).timeout
+	if not FileAccess.file_exists(ack_path):
+		return false
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(ack_path))
+	return true
+
+
+## Waits (up to timeout_sec) until the running game's MCPInputService has
+## consumed the previous input payload at `path`. The game reads and deletes
+## that single file once per frame, so writing a new payload before it has
+## been read silently replaced — and dropped — the previous input. Returns
+## false on timeout; callers then overwrite as before so a stale file left by
+## a stopped or paused game cannot block input forever.
+func await_input_payload_consumed(path: String, timeout_sec: float = 1.0) -> bool:
+	# Monotonic deadline: in a slow editor, counting timer ticks turned the
+	# 1 s wait into close to a minute, so input could be published long
+	# after its caller had timed out.
+	var deadline_ms := Time.get_ticks_msec() + int(timeout_sec * 1000.0)
+	while FileAccess.file_exists(path):
+		if Time.get_ticks_msec() >= deadline_ms:
+			return false
+		await get_tree().create_timer(0.02).timeout
+	# The file may have gone while this editor was blocked past the deadline;
+	# the caller has given up by then, so do not report success.
+	return Time.get_ticks_msec() < deadline_ms
+
+
+## ── Editor busy state (filesystem scan / import progress) ─────────────────
+## Import and other long editor tasks show Godot's ProgressDialog ("(Re)Importing
+## Assets"). While it is up the editor still runs frames (the dialog pumps the
+## main loop), so MCP commands keep executing — and a screenshot taken then
+## captures the dialog. These helpers let commands wait for it to go away.
+
+static var _progress_dialog_cache: Array = []
+static var _progress_dialog_searched_ms := -1000000
+
+
+func _progress_dialog_nodes() -> Array:
+	var alive: Array = []
+	for n: Variant in _progress_dialog_cache:
+		if is_instance_valid(n):
+			alive.append(n)
+	# Walking the whole editor tree is not free, so when no dialog was found
+	# the search is repeated at most every 10 seconds.
+	if alive.is_empty() and is_inside_tree() and Time.get_ticks_msec() - _progress_dialog_searched_ms > 10000:
+		_progress_dialog_searched_ms = Time.get_ticks_msec()
+		# ProgressDialog is an internal editor class; find_children matches it
+		# by class name whatever it derives from (a popup window or an embedded
+		# control, depending on the Godot version). It is created once per
+		# editor session, so it is cached.
+		for n in get_tree().root.find_children("*", "ProgressDialog", true, false):
+			alive.append(n)
+	_progress_dialog_cache = alive
+	return alive
+
+
+## {busy, scanning, progress_dialog_visible}. busy is true while the
+## filesystem is being scanned or a progress dialog (import, etc.) is shown.
+func get_editor_busy_state() -> Dictionary:
+	var fs := EditorInterface.get_resource_filesystem()
+	var scanning := fs != null and fs.is_scanning()
+	var dialog_visible := false
+	for n: Variant in _progress_dialog_nodes():
+		if is_instance_valid(n) and bool((n as Object).get("visible")):
+			dialog_visible = true
+			break
+	return {
+		"busy": scanning or dialog_visible,
+		"scanning": scanning,
+		"progress_dialog_visible": dialog_visible,
+	}
+
+
+## Waits until the editor has not been busy for `settle_sec`, or until
+## `timeout_sec` passes. Returns {idle: bool, waited_ms: int, last_state}.
+## After any wait, two frames are let through so the next capture no longer
+## shows the dialog.
+func wait_for_editor_idle(timeout_sec: float, settle_sec: float = 0.3) -> Dictionary:
+	var start := Time.get_ticks_msec()
+	var deadline := start + int(timeout_sec * 1000.0)
+	var state := get_editor_busy_state()
+	if not state["busy"] and settle_sec <= 0.0:
+		return {"idle": true, "waited_ms": 0, "last_state": state}
+	var idle_since := start if not state["busy"] else -1
+	var waited := false
+	while true:
+		var now := Time.get_ticks_msec()
+		if idle_since >= 0 and now - idle_since >= int(settle_sec * 1000.0):
+			break
+		if now >= deadline:
+			break
+		waited = true
+		await get_tree().create_timer(0.1).timeout
+		state = get_editor_busy_state()
+		if state["busy"]:
+			idle_since = -1
+		elif idle_since < 0:
+			idle_since = Time.get_ticks_msec()
+	if waited:
+		await get_tree().process_frame
+		await get_tree().process_frame
+	return {
+		"idle": not state["busy"],
+		"waited_ms": Time.get_ticks_msec() - start,
+		"last_state": state,
+	}
+
+
+## Find node by path in edited scene
+func find_node_by_path(node_path: String) -> Node:
+	var root := get_edited_root()
+	if root == null:
+		return null
+	if node_path == "." or node_path == root.name:
+		return root
+	# As the running game names it: /root/Main/Player
+	if node_path == "/root/" + root.name:
+		return root
+	if node_path.begins_with("/root/" + root.name + "/"):
+		return root.get_node_or_null(node_path.trim_prefix("/root/" + root.name + "/"))
+	# Try relative from root
+	if root.has_node(node_path):
+		return root.get_node(node_path)
+	# Try with root name prefix stripped
+	if node_path.begins_with(root.name + "/"):
+		var rel := node_path.substr(root.name.length() + 1)
+		if root.has_node(rel):
+			return root.get_node(rel)
+	return null

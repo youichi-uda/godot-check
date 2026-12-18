@@ -1,0 +1,60 @@
+name: "godot-check"
+description: "Checks a Godot 4 project in CI: broken references, UIDs, scripts, GDScript warnings, export presets, scenes, tests."
+author: "abyo software"
+branding:
+  icon: "check-circle"
+  color: "green"
+
+inputs:
+  project:
+    description: "Folder of project.godot, relative to the repository."
+    default: "."
+  godot-version:
+    description: "Godot version for chickensoft-games/setup-godot, e.g. 4.8.0. Empty: Godot is already installed and `godot` is on the PATH."
+    default: "4.8.0"
+  fail-on:
+    description: "error, warning or never. Empty: [godot_check] fail_on in the settings, else error."
+    default: ""
+  config:
+    description: "Settings file, as a res:// path (default res://godot-check.cfg)."
+    default: ""
+
+outputs:
+  junit:
+    description: "Path of the JUnit report."
+    value: ${{ steps.check.outputs.junit }}
+  json:
+    description: "Path of the JSON report."
+    value: ${{ steps.check.outputs.json }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Godot
+      if: ${{ inputs.godot-version != '' }}
+      uses: chickensoft-games/setup-godot@v2
+      with:
+        version: ${{ inputs.godot-version }}
+        use-dotnet: false
+        include-templates: false
+
+    - name: godot-check
+      id: check
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        CONFIG: ${{ inputs.config }}
+      run: |
+        prefix="${PROJECT#./}"
+        prefix="${prefix%/}"
+        [ "$prefix" = "." ] && prefix=""
+        [ -n "$prefix" ] && prefix="$prefix/"
+        junit="$RUNNER_TEMP/godot-check.xml"
+        json="$RUNNER_TEMP/godot-check.json"
+        echo "junit=$junit" >> "$GITHUB_OUTPUT"
+        echo "json=$json" >> "$GITHUB_OUTPUT"
+        args=(--github "--junit=$junit" "--json=$json" "--path-prefix=$prefix")
+        [ -n "$FAIL_ON" ] && args+=("--fail-on=$FAIL_ON")
+        [ -n "$CONFIG" ] && args+=("--config=$CONFIG")
+        GODOT="${GODOT:-godot}" bash "$GITHUB_ACTION_PATH/run.sh" "$PROJECT" "${args[@]}"
