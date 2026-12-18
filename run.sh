@@ -22,8 +22,8 @@ command -v "$GODOT" > /dev/null 2>&1 || [ -x "$GODOT" ] || { echo "::error title
 # Windows: Godot names itself by the path it was started from, and the
 # processes it starts through cmd.exe (the GUT tests) are found only by a name
 # that ends in .exe. setup-godot's `godot` is a link without it, so Godot is
-# started as godot.exe: next to it if there is one, else a link (or copy) in a
-# temporary folder that is removed afterwards.
+# started as godot.exe: a link to (or copy of) that very file, in a temporary
+# folder that is removed afterwards.
 EXE_DIR=""
 case "$(uname -s)" in
 	MINGW* | MSYS* | CYGWIN*)
@@ -31,13 +31,9 @@ case "$(uname -s)" in
 		case "$found" in
 			*.exe | *.EXE) ;;
 			*)
-				if [ -f "$found.exe" ]; then
-					GODOT="$found.exe"
-				else
-					EXE_DIR="$(mktemp -d)" || { echo "::error title=godot-check::Could not make a temporary folder."; exit 2; }
-					ln "$found" "$EXE_DIR/godot.exe" 2> /dev/null || cp "$found" "$EXE_DIR/godot.exe" || { echo "::error title=godot-check::Could not give $found the name godot.exe."; exit 2; }
-					GODOT="$EXE_DIR/godot.exe"
-				fi
+				EXE_DIR="$(mktemp -d)" || { echo "::error title=godot-check::Could not make a temporary folder."; exit 2; }
+				ln "$found" "$EXE_DIR/godot.exe" 2> /dev/null || cp "$found" "$EXE_DIR/godot.exe" || { echo "::error title=godot-check::Could not give $found the name godot.exe."; exit 2; }
+				GODOT="$EXE_DIR/godot.exe"
 				;;
 		esac
 		;;

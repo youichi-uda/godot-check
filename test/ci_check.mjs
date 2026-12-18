@@ -357,14 +357,27 @@ script = ExtResource("3")
   // On Windows, Godot as setup-godot installs it: a name without .exe. The
   // tests are started through cmd.exe, which needs the .exe (run.sh sees to it).
   let godot = GODOT;
+  let binDir = null;
   if (process.platform === "win32") {
-    godot = join(mkdtempSync(join(tmpdir(), "godot-check-bin-")), "godot");
-    // The real editor, not the _console.exe wrapper (which needs its own name).
-    const real = GODOT.replace(/_console\.exe$/i, ".exe");
-    cpSync(existsSync(real) ? real : GODOT, godot);
+    // GODOT may be a name on the PATH; the real editor, not the _console.exe
+    // wrapper (which needs its own name next to the editor).
+    let file = GODOT;
+    if (!existsSync(file)) {
+      const where = spawnSync("where", [GODOT], { encoding: "utf8" });
+      file = (where.stdout || "").split(/\r?\n/).find((l) => l.trim()) ?? GODOT;
+    }
+    const real = file.replace(/_console\.exe$/i, ".exe");
+    binDir = mkdtempSync(join(tmpdir(), "godot-check-bin-"));
+    godot = join(binDir, "godot");
+    cpSync(existsSync(real) ? real : file, godot);
   }
   const json = join(dir, "..", `${dir.split(/[\\/]/).pop()}-action.json`);
-  const r = spawnSync("bash", [join(action, "run.sh"), dir, "--no-github", `--json=${json}`], { encoding: "utf8", env: { ...process.env, GODOT: godot }, timeout: 600000 });
+  let r;
+  try {
+    r = spawnSync("bash", [join(action, "run.sh"), dir, "--no-github", `--json=${json}`], { encoding: "utf8", env: { ...process.env, GODOT: godot }, timeout: 600000 });
+  } finally {
+    if (binDir) rmSync(binDir, { recursive: true, force: true });
+  }
   const report = existsSync(json) ? JSON.parse(readFileSync(json, "utf8")) : null;
   expect(report?.edition === "free", "Action: edition free");
   expect(report && Object.values(report.checks).every((c) => c.state !== "pro"), "Action: every check runs (none is kept for Pro)");
