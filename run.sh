@@ -29,6 +29,8 @@ EXE_DIR=""
 case "$(uname -s)" in
 	MINGW* | MSYS* | CYGWIN*)
 		found="$(command -v "$GODOT" 2> /dev/null || echo "$GODOT")"
+		# A file in this folder that is not on the PATH: keep its folder.
+		case "$found" in */* | *\\*) ;; *) [ -e "$found" ] && found="$PWD/$found" ;; esac
 		case "$found" in
 			*.exe | *.EXE) ;;
 			*)
