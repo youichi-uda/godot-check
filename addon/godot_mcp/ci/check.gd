@@ -487,14 +487,20 @@ func _check_circular_dependencies() -> String:
 		for scene: Variant in cycle:
 			_in_cycles[str(scene)] = true
 		# The ring, without the first scene repeated at its end, begun at its
-		# first scene outside a .gdignore folder: the finding is there, whatever
-		# order the scenes were found in.
+		# first scene outside .gdignore folders and exclusions: the finding is
+		# there, whatever order the scenes were found in.
 		var ring: Array = cycle.slice(0, cycle.size() - 1) if cycle.size() > 1 and str(cycle[-1]) == str(cycle[0]) else cycle.duplicate()
-		var at := 0
+		var at := -1  # a scene that is neither in a .gdignore folder nor excluded
+		var outside := -1  # else one that is at least not in a .gdignore folder
 		for i: int in ring.size():
-			if not _in_gdignore(str(ring[i])):
+			if _in_gdignore(str(ring[i])):
+				continue
+			if outside == -1:
+				outside = i
+			if not _excluded(str(ring[i])):
 				at = i
 				break
+		at = at if at != -1 else maxi(outside, 0)
 		ring = ring.slice(at) + ring.slice(0, at)
 		var first := str(ring[0])
 		var next := str(ring[1]) if ring.size() > 1 else first

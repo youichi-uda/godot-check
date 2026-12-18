@@ -155,6 +155,7 @@ codesign/password="hunter2"
   const cfg = check(dir);
   expect(cfg.report?.checks.scripts.state === "off", "settings file: a check turned off");
   expect(cfg.report && !cfg.report.findings.some((f) => f.file.startsWith("scenes/")), "settings file: excluded folder");
+  expect(cfg.report && has(cfg.report, "circular_dependencies", "error", "loop/p.tscn"), "settings file: a cycle stays reported at a scene that is not excluded");
   expect(cfg.report && cfg.report.findings.filter((f) => f.check === "export_presets").every((f) => f.severity === "warning"), "settings file: severity changed");
 }
 
