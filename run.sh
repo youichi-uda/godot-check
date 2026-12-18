@@ -19,6 +19,30 @@ PROJECT="$(cd "$PROJECT" && pwd)" || { echo "godot-check: no folder $1" >&2; exi
 [ -f "$PROJECT/project.godot" ] || { echo "::error title=godot-check::No project.godot in $PROJECT"; exit 2; }
 command -v "$GODOT" > /dev/null 2>&1 || [ -x "$GODOT" ] || { echo "::error title=godot-check::Godot not found ($GODOT). Install it first, e.g. with chickensoft-games/setup-godot."; exit 2; }
 
+# Windows: Godot names itself by the path it was started from, and the
+# processes it starts through cmd.exe (the GUT tests) are found only by a name
+# that ends in .exe. setup-godot's `godot` is a link without it, so Godot is
+# started as godot.exe: next to it if there is one, else a link (or copy) in a
+# temporary folder that is removed afterwards.
+EXE_DIR=""
+case "$(uname -s)" in
+	MINGW* | MSYS* | CYGWIN*)
+		found="$(command -v "$GODOT" 2> /dev/null || echo "$GODOT")"
+		case "$found" in
+			*.exe | *.EXE) ;;
+			*)
+				if [ -f "$found.exe" ]; then
+					GODOT="$found.exe"
+				else
+					EXE_DIR="$(mktemp -d)" || { echo "::error title=godot-check::Could not make a temporary folder."; exit 2; }
+					ln "$found" "$EXE_DIR/godot.exe" 2> /dev/null || cp "$found" "$EXE_DIR/godot.exe" || { echo "::error title=godot-check::Could not give $found the name godot.exe."; exit 2; }
+					GODOT="$EXE_DIR/godot.exe"
+				fi
+				;;
+		esac
+		;;
+esac
+
 ADDON="$PROJECT/addons/godot_mcp"
 PUT_IN=""
 ASIDE=""
@@ -30,6 +54,10 @@ restore() {
 	if [ -n "$ASIDE" ]; then
 		mv "$ASIDE" "$ADDON" || echo "::error title=godot-check::Could not put the project's addons/godot_mcp back. It is in $ASIDE."
 		ASIDE=""
+	fi
+	if [ -n "$EXE_DIR" ]; then
+		rm -rf "$EXE_DIR"
+		EXE_DIR=""
 	fi
 	return 0
 }

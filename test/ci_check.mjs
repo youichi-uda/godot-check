@@ -27,6 +27,20 @@ const [MAJOR, MINOR] = execFileSync(GODOT, ["--version"], { encoding: "utf8" }).
 const ABSTRACT = MAJOR > 4 || MINOR >= 5;  // @abstract came with Godot 4.5
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 
+// A stand-in for GUT's command line (the real GUT is tested in godot-check-e2e):
+// writes a JUnit report with one passing and one failing test.
+const FAKE_GUT = `extends SceneTree
+func _initialize() -> void:
+	var junit := ""
+	for a in OS.get_cmdline_args():
+		if a.begins_with("-gjunit_xml_file="):
+			junit = a.trim_prefix("-gjunit_xml_file=")
+	var f := FileAccess.open(junit, FileAccess.WRITE)
+	f.store_string('<?xml version="1.0"?><testsuites><testsuite name="res://test/test_a.gd" tests="2" failures="1" skipped="0"><testcase name="test_ok" status="pass" time="0.1"/><testcase name="test_bad" status="fail" time="0.1"><failure message="failed"><![CDATA[Expected 1, got 2 at line 7]]></failure></testcase></testsuite></testsuites>')
+	f.close()
+	quit(1)
+`;
+
 let failures = 0;
 let checks = 0;
 function expect(ok, what) {
@@ -265,18 +279,7 @@ script = ExtResource("3")
 
 // ── 3c. Tests: a stand-in for GUT's command line (the real GUT is not here) ──
 {
-  const fakeGut = `extends SceneTree
-func _initialize() -> void:
-	var junit := ""
-	for a in OS.get_cmdline_args():
-		if a.begins_with("-gjunit_xml_file="):
-			junit = a.trim_prefix("-gjunit_xml_file=")
-	var f := FileAccess.open(junit, FileAccess.WRITE)
-	f.store_string('<?xml version="1.0"?><testsuites><testsuite name="res://test/test_a.gd" tests="2" failures="1" skipped="0"><testcase name="test_ok" status="pass" time="0.1"/><testcase name="test_bad" status="fail" time="0.1"><failure message="failed"><![CDATA[Expected 1, got 2 at line 7]]></failure></testcase></testsuite></testsuites>')
-	f.close()
-	quit(1)
-`;
-  const dir = withAddon(project("tests", { "addons/gut/gut_cmdln.gd": fakeGut, "test/test_a.gd": "extends Node\n" }));
+  const dir = withAddon(project("tests", { "addons/gut/gut_cmdln.gd": FAKE_GUT, "test/test_a.gd": "extends Node\n" }));
   godot(dir, ["--import"]);
   const { code, report } = check(dir, ["--only=tests"]);
   expect(code === 1, `tests: a failed test fails the check (got ${code})`);
@@ -348,13 +351,26 @@ func _initialize() -> void:
   const dir = project("action", {
     "scenes/main.tscn": `[gd_scene load_steps=2 format=3]\n\n[ext_resource type="Texture2D" path="res://art/missing.png" id="1"]\n\n[node name="Main" type="Sprite2D"]\ntexture = ExtResource("1")\n`,
     "addons/godot_mcp/plugin.cfg": "[plugin]\n\nname=\"Godot MCP Pro\"\nversion=\"1.20.0\"\nscript=\"plugin.gd\"\n",
+    "addons/gut/gut_cmdln.gd": FAKE_GUT,
+    "test/test_a.gd": "extends Node\n",
   });
+  // On Windows, Godot as setup-godot installs it: a name without .exe. The
+  // tests are started through cmd.exe, which needs the .exe (run.sh sees to it).
+  let godot = GODOT;
+  if (process.platform === "win32") {
+    godot = join(mkdtempSync(join(tmpdir(), "godot-check-bin-")), "godot");
+    // The real editor, not the _console.exe wrapper (which needs its own name).
+    const real = GODOT.replace(/_console\.exe$/i, ".exe");
+    cpSync(existsSync(real) ? real : GODOT, godot);
+  }
   const json = join(dir, "..", `${dir.split(/[\\/]/).pop()}-action.json`);
-  const r = spawnSync("bash", [join(action, "run.sh"), dir, "--no-github", `--json=${json}`], { encoding: "utf8", env: { ...process.env, GODOT }, timeout: 600000 });
+  const r = spawnSync("bash", [join(action, "run.sh"), dir, "--no-github", `--json=${json}`], { encoding: "utf8", env: { ...process.env, GODOT: godot }, timeout: 600000 });
   const report = existsSync(json) ? JSON.parse(readFileSync(json, "utf8")) : null;
   expect(report?.edition === "free", "Action: edition free");
   expect(report && Object.values(report.checks).every((c) => c.state !== "pro"), "Action: every check runs (none is kept for Pro)");
   expect(r.status === 1 && report && has(report, "broken_references", "error", "scenes/main.tscn", 3), "Action: finds the broken reference");
+  expect(report?.checks.tests.note === "2 tests, 1 passed", `Action: the tests run${process.platform === "win32" ? ", with Godot named without .exe" : ""} (${report?.checks.tests.note})`);
+  if (r.status !== 1 || !report) console.log(`  run.sh said: ${(r.stdout + r.stderr).slice(-1500)}`);
   expect(readFileSync(join(dir, "addons", "godot_mcp", "plugin.cfg"), "utf8").includes("1.20.0") && !existsSync(join(dir, "addons", "godot_mcp", "ci")), "Action: the project's older add-on is back, the check's copy is gone");
 }
 
