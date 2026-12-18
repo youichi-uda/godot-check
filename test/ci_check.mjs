@@ -155,7 +155,9 @@ codesign/password="hunter2"
   const cfg = check(dir);
   expect(cfg.report?.checks.scripts.state === "off", "settings file: a check turned off");
   expect(cfg.report && !cfg.report.findings.some((f) => f.file.startsWith("scenes/")), "settings file: excluded folder");
-  expect(cfg.report && has(cfg.report, "circular_dependencies", "error", "loop/p.tscn"), "settings file: a cycle stays reported at a scene that is not excluded");
+  writeFileSync(join(dir, "godot-check.cfg"), `[godot_check]\nonly=PackedStringArray("circular_dependencies")\nexclude=PackedStringArray("res://scenes/a.tscn")\n`);
+  const part = check(dir);
+  expect(part.report && has(part.report, "circular_dependencies", "error", "scenes/b.tscn"), "settings file: a cycle with one scene excluded is reported at the other");
   expect(cfg.report && cfg.report.findings.filter((f) => f.check === "export_presets").every((f) => f.severity === "warning"), "settings file: severity changed");
 }
 
