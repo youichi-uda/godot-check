@@ -8,7 +8,7 @@
 // Each case builds a throwaway project in the temp folder. Exits 1 on any
 // failure.
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -134,7 +134,7 @@ codesign/password="hunter2"
     expect(!report.findings.some((f) => f.file === "art/used.png"), "a used file is not reported");
     expect(!report.findings.some((f) => f.check !== "circular_dependencies" && f.file.startsWith("ignored/"))
       && !report.findings.some((f) => f.check === "circular_dependencies" && f.message.includes("ignored/x.tscn")), "nothing only in a folder with a .gdignore is reported");
-    expect(report.findings.some((f) => f.check === "circular_dependencies" && f.message.includes("loop/p.tscn")), "a cycle through a .gdignore folder is still reported");
+    expect(has(report, "circular_dependencies", "error", "loop/p.tscn"), "a cycle through a .gdignore folder is still reported, at the scene outside it");
     expect(report.checks.scene_complexity.state === "ran", "scene complexity ran");
     expect(report.checks.uid.note.includes("Git"), "uid: says it did not compare with Git outside a repository");
     expect(!out.includes("Nonexistent function 'get_edited_scene_root'"), "no editor call without an editor");
@@ -327,6 +327,19 @@ func _initialize() -> void:
     expect(existsSync(join(tmp, "eq", "action.yml")), "build.mjs --out=<dir>");
     execFileSync(process.execPath, [build, "--out", join(tmp, "a")], { stdio: "ignore" });
     action = join(tmp, "a");
+    // A link as --out, also written "link/" and "link/.": refused, and what it
+    // leads to is left alone.
+    const target = join(tmp, "target");
+    mkdirSync(target);
+    writeFileSync(join(target, "keep.txt"), "keep");
+    const link = join(tmp, "link");
+    try { symlinkSync(target, link, "junction"); } catch { /* no links here */ }
+    if (existsSync(link)) {
+      for (const spelled of [link, link + "/", link + "/."]) {
+        const r = spawnSync(process.execPath, [build, "--out", spelled], { encoding: "utf8" });
+        expect(r.status !== 0 && existsSync(join(target, "keep.txt")), `build.mjs refuses a link as --out (${spelled.slice(tmp.length)})`);
+      }
+    }
     expect(existsSync(join(action, "action.yml")) && existsSync(join(action, "test", "ci_check.mjs")), "build.mjs --out <dir>: action.yml at the top, and the tests");
   }
   const dir = project("action", {

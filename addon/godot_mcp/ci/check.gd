@@ -486,11 +486,20 @@ func _check_circular_dependencies() -> String:
 			continue  # all in folders Godot leaves out (.gdignore); a cycle through one is still reported
 		for scene: Variant in cycle:
 			_in_cycles[str(scene)] = true
-		var first := str(cycle[0])
-		var text := _read(first)
-		var next := str(cycle[1]) if cycle.size() > 1 else first
-		_add({"file": first, "line": _line_of(text, "path=\"%s\"" % next),
-			"message": "These scenes include each other: %s. Godot cannot load them." % " -> ".join(PackedStringArray(cycle))})
+		# The ring, without the first scene repeated at its end, begun at its
+		# first scene outside a .gdignore folder: the finding is there, whatever
+		# order the scenes were found in.
+		var ring: Array = cycle.slice(0, cycle.size() - 1) if cycle.size() > 1 and str(cycle[-1]) == str(cycle[0]) else cycle.duplicate()
+		var at := 0
+		for i: int in ring.size():
+			if not _in_gdignore(str(ring[i])):
+				at = i
+				break
+		ring = ring.slice(at) + ring.slice(0, at)
+		var first := str(ring[0])
+		var next := str(ring[1]) if ring.size() > 1 else first
+		_add({"file": first, "line": _line_of(_read(first), "path=\"%s\"" % next),
+			"message": "These scenes include each other: %s. Godot cannot load them." % " -> ".join(PackedStringArray(ring + [first]))})
 	return ""
 
 
